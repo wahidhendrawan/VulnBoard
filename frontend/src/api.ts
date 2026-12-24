@@ -1,5 +1,20 @@
 import axios from 'axios';
-import type { Framework, Template, Engagement, FindingInput, FindingTemplate, User } from './types';
+import type {
+  Framework,
+  Template,
+  Engagement,
+  FindingInput,
+  FindingTemplate,
+  User,
+  RemediationStatus,
+  RetestStatus,
+  RemediationFinding,
+  FindingsListResponse,
+  FindingMutationResponse,
+  TicketProviderStatus,
+  CreateTicketResponse,
+  TicketCreationProvider,
+} from './types';
 
 const api = axios.create({ baseURL: import.meta.env.VITE_API_BASE || 'http://localhost:4000/api' });
 
@@ -63,4 +78,45 @@ export const scannerApi = {
   uploadBurp: (file: File) => uploadScan('/scanner/burp', file),
   uploadZap: (file: File) => uploadScan('/scanner/zap', file),
   uploadNmap: (file: File) => uploadScan('/scanner/nmap', file),
+};
+
+/* ── Remediation tracking ──────────────────────────────────────────────── */
+
+export type FindingsQuery = {
+  engagementId?: string;
+  status?: RemediationStatus;
+  retestStatus?: RetestStatus;
+  severity?: 'Critical' | 'High' | 'Medium' | 'Low';
+  owner?: string;
+  cve?: string;
+  kev?: 'true' | 'false';
+  overdue?: 'true' | 'false';
+  sort?: 'priority' | 'due' | 'created';
+  limit?: number;
+  offset?: number;
+};
+
+export type RemediationPatch = {
+  status?: RemediationStatus;
+  retestStatus?: RetestStatus;
+  owner?: string | null;
+  dueDate?: string | null;
+  remediationNote?: string | null;
+  ticketProvider?: string | null;
+  ticketKey?: string | null;
+  ticketUrl?: string | null;
+};
+
+export const findingsApi = {
+  list: (params: FindingsQuery = {}) =>
+    api.get<FindingsListResponse>('/findings', { params }).then(r => r.data),
+  get: (id: string) => api.get<RemediationFinding>(`/findings/${id}`).then(r => r.data),
+  update: (id: string, patch: RemediationPatch) =>
+    api.patch<FindingMutationResponse>(`/findings/${id}`, patch).then(r => r.data),
+  retest: (id: string, body: { result: 'passed' | 'failed'; note?: string }) =>
+    api.post<FindingMutationResponse>(`/findings/${id}/retest`, body).then(r => r.data),
+  ticketProviders: () =>
+    api.get<{ providers: TicketProviderStatus[] }>('/findings/ticket-providers').then(r => r.data.providers),
+  createTicket: (id: string, provider?: TicketCreationProvider) =>
+    api.post<CreateTicketResponse>(`/findings/${id}/ticket`, provider ? { provider } : {}).then(r => r.data),
 };

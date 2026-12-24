@@ -6,13 +6,18 @@ This increment turns those findings into a remediation workflow:
 - lifecycle state (`open` → `triaged` → `in_progress` → `resolved` / `accepted` / `false_positive`);
 - retest tracking (`not_requested` → `requested` → `passed` / `failed`);
 - owner, remediation due date, notes, and a link to a Jira / Linear / GitHub issue;
+- one-click ticket creation in Jira, Linear or GitHub (the issue link is stored
+  on the finding, no copy/paste required);
+- a remediation queue and finding workspace in the web UI (filters, SLA badges,
+  retest actions, owner/note editing, activity timeline and ticket creation);
 - CVSS v4.0 and v3.1 base scoring, EPSS probability, and CISA KEV enrichment;
 - a prioritised remediation queue with SLA status and an activity timeline;
 - a standard [`security-findings` v0.1](https://github.com/wahidhendrawan/security-findings)
   bundle export for downstream tooling.
 
-Everything below is backed by tests in `backend/src/**/*.test.ts` and runs in
-CI (`.github/workflows/ci.yml`) and the Docker Compose smoke test.
+Everything below is backed by tests in `backend/src/**/*.test.ts` and
+`frontend/src/**/*.test.tsx`, and runs in CI (`.github/workflows/ci.yml`) and
+the Docker Compose smoke test.
 
 ## Data model
 
@@ -37,8 +42,8 @@ works for data that existed before the migration.
 `FindingActivity` rows record `finding.created`, `finding.imported`,
 `status.changed`, `retest.requested`, `retest.passed`, `retest.failed`,
 `retest.reset`, `risk.updated`, `risk.enriched`, `ticket.linked`,
-`ticket.unlinked`, and `remediation.updated`, with the actor and a JSON change
-map.
+`ticket.unlinked`, `ticket.created`, and `remediation.updated`, with the actor
+and a JSON change map.
 
 ## Workflow rules
 
@@ -167,6 +172,41 @@ curl -X POST http://localhost:4000/api/findings/$FINDING_ID/retest \
 
 Audited as `finding.retest`.
 
+### Check ticket provider configuration
+
+`GET /api/findings/ticket-providers` reports which ticket providers have their
+credentials configured:
+
+```json
+{
+  "providers": [
+    { "provider": "github", "configured": false, "missing": ["GITHUB_TICKET_TOKEN", "GITHUB_TICKET_REPO"] },
+    { "provider": "jira", "configured": false, "missing": ["JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN", "JIRA_PROJECT_KEY"] },
+    { "provider": "linear", "configured": false, "missing": ["LINEAR_API_KEY", "LINEAR_TEAM_ID"] }
+  ]
+}
+```
+
+Only missing variable *names* are returned; values are never exposed. The
+remediation UI uses this to show the available "Create ... issue" actions.
+
+### Create a ticket
+
+`POST /api/findings/:id/ticket` creates an issue in a configured provider and
+links it to the finding:
+
+```bash
+curl -X POST http://localhost:4000/api/findings/$FINDING_ID/ticket \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"provider": "jira"}'
+```
+
+`provider` is optional. When it is omitted, the only configured provider is
+used; when several are configured the API returns HTTP 400 and asks for one.
+The finding must not already have a `ticketUrl` (HTTP 409 otherwise). See
+[Ticket creation](#ticket-creation) for credentials, payload and error
+semantics.
+
 ### Import EPSS / CISA KEV enrichment
 
 `POST /api/findings/enrich` accepts a normalized snapshot and updates every
@@ -191,8 +231,9 @@ capped at 1,000 entries. The response reports `epssEntries`, `kevEntries`,
 transaction; each changed finding gets a `risk.enriched` activity. The import
 is audited as `finding.enrich`.
 
-To build that snapshot from the public feeds, download them first (VulnBoard
-performs no outbound network calls) and run the converter:
+To build that snapshot from the public feeds, download them first (the threat
+intel path performs no outbound network calls; only an explicit ticket-create
+request calls a provider) and run the converter:
 
 ```bash
 # FIRST EPSS CSV (epss_scores-current.csv.gz) and CISA KEV JSON
@@ -223,6 +264,94 @@ The response is an attachment named
 `vulnboard-<engagement-id>-security-findings.json`, audited as
 `engagement.export_security_findings`. The bundle validates against the shared
 `security-findings` v0.1 schemas; see the mapping table below.
+
+## Ticket creation
+
+`POST /api/findings/:id/ticket` turns a finding into a real issue. VulnBoard
+builds the title and Markdown body (summary, remediation context table, impact,
+recommendation, evidence, backlink) and calls the provider's API. The returned
+key and URL are stored as `ticketKey` / `ticketUrl` / `ticketProvider`, an
+activity row with action `ticket.created` is appended, and the request is
+audited as `finding.ticket_create`.
+
+### Credentials
+
+Ticket credentials are read from the backend environment only; they are never
+accepted from a request, and the destination endpoints are fixed. Configure at
+least one provider:
+
+| Provider | Variables | Notes |
+| --- | --- | --- |
+| GitHub | `GITHUB_TICKET_TOKEN`, `GITHUB_TICKET_REPO` | Token needs `issues: write` on the repo (`owner/repo`). Calls `POST https://api.github.com/repos/<repo>/issues`. |
+| Jira | `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, `JIRA_PROJECT_KEY` | `JIRA_BASE_URL` must be `https://` (Cloud `https://<site>.atlassian.net` or self-hosted); `JIRA_ISSUE_TYPE` defaults to `Task`. Uses `POST <base>/rest/api/2/issue` with basic auth and stores `<base>/browse/<key>`. Set `JIRA_ALLOW_HTTP=true` only for a trusted self-hosted Jira over `http://`. |
+| Linear | `LINEAR_API_KEY`, `LINEAR_TEAM_ID` | Calls `https://api.linear.app/graphql` (`issueCreate`). The team id is the target team. |
+
+`VULNBOARD_PUBLIC_URL` is optional; when set, the issue body links back to
+`<url>/remediation?finding=<id>`.
+
+### Behaviour and errors
+
+| Situation | Response |
+| --- | --- |
+| Finding is outside the caller tenant / unknown | 404 |
+| Caller lacks `editor` | 403 |
+| Unknown request fields or unsupported provider | 400 |
+| Several providers configured and `provider` omitted | 400 with the configured list |
+| Requested provider (or all providers) not configured | 503 with `missing` variable names |
+| Finding already has a ticket link | 409 with the existing link |
+| Provider rejects the request or is unreachable | 502 with a sanitized provider message and `provider`; the finding is left untouched |
+| Success | 201 with the updated finding, `risk`, `activity` and `ticket` |
+
+The body is capped at 12,000 characters and the title at 250; an oversized body
+is truncated with a note and `ticket.truncated` is `true`. Both success and
+failure responses are safe to show to an editor: tokens and authorization
+headers are never echoed.
+
+Security notes: only fixed provider endpoints are called (no user-supplied
+destination URL or token), the Jira base URL rejects embedded credentials and
+plain `http://` unless `JIRA_ALLOW_HTTP=true`, and provider requests time out
+after 15 seconds. Outbound calls happen only on an explicit create request.
+
+Limitations: creation is one-way. VulnBoard does not poll issue state, sync
+comments or reopen/close findings from the ticket, and Jira descriptions are
+sent as the REST v2 plain-text field (Markdown renders as readable text, not
+rich formatting). Only one target per provider is configurable (one GitHub repo,
+one Jira project, one Linear team), and labels/assignees are not set. Evidence
+text is included in the issue body, so only create tickets for findings whose
+evidence is safe to share with the ticket audience. There is no distributed
+lock; two simultaneous create requests for the same finding could both create
+an issue, although the second link update is last-write-wins. If the database
+update fails after the provider accepted the issue, the issue exists without a
+link; create the link with `PATCH /api/findings/:id` using the issue URL.
+
+## Remediation UI
+
+The frontend adds a **Remediation** page (`/remediation`, linked from the header
+and from each engagement detail) that talks only to the APIs above:
+
+- summary cards for total, open, overdue, due-soon and KEV-listed findings;
+- status, severity, KEV, SLA and sort controls mapped to the queue query
+  parameters, plus an engagement filter via `/remediation?engagementId=<id>`;
+- queue rows showing priority, severity, status, SLA countdown, owner, due
+  date, CVE and ticket indicators;
+- a finding workspace with the risk summary, owner/due date/status/note form,
+  retest actions ("Request retest", "Record retest passed/failed"), ticket link
+  or provider create buttons, finding content and the activity timeline;
+- deep links via `/remediation?finding=<id>`, the same URL used in ticket
+  backlinks.
+
+Resolving is still server-gated: selecting `resolved` without a passed retest
+returns the workflow error and shows it in the workspace. Ticket creation shows
+the returned issue link or the sanitized provider error, and hides buttons when
+no provider is configured (the page explains which environment variables to
+set).
+
+Tests: `frontend/src/pages/Remediation.test.tsx` (Vitest + Testing Library,
+jsdom) covers queue loading and filters, engagement filtering, error/retry,
+detail loading, owner/status/note updates, passed/requested retests, workflow
+error display, ticket creation for a configured provider, provider failures and
+the unconfigured hint. CI runs `npm run typecheck`, `npm test` and `npm run
+build` for the frontend.
 
 ## CVSS support
 
@@ -307,7 +436,7 @@ python3 /path/to/security-findings/scripts/validate.py bundle.json
   `super_admin` with `all_tenants=true` can read across tenants, and those
   reads are written to the audit log.
 - Mutations and exports write `AuditLog` rows:
-  `finding.update`, `finding.retest`, `finding.enrich`,
+  `finding.update`, `finding.retest`, `finding.ticket_create`, `finding.enrich`,
   `engagement.export_security_findings`; super-admin list/read activity is
   audited as `finding.list_all_tenants`, `finding.read_all_tenants`,
   `finding.activity_all_tenants`.
@@ -318,21 +447,26 @@ python3 /path/to/security-findings/scripts/validate.py bundle.json
   vectors are rejected; supporting them would need the full CVSS v4.0 macro
   scoring.
 - **EPSS/KEV are snapshot driven.** VulnBoard does not poll FIRST or CISA on a
-  schedule. The operator downloads feeds and runs the converter. Enrichment
-  only updates CVEs present in the snapshot; it does not clear KEV flags for
-  CVEs missing from a later snapshot.
-- **Ticket sync is link-only.** `ticketUrl`/`ticketKey`/`ticketProvider` store
-  and display a link to Jira/Linear/GitHub; VulnBoard does not create tickets
-  or poll their state. That keeps the deployment free of external credentials.
+  schedule. An operator (or a cron job) downloads the feeds, runs the converter
+  and posts the snapshot. Enrichment only updates CVEs present in the snapshot;
+  it does not clear KEV flags for CVEs missing from a later snapshot. A
+  scheduled in-app refresh remains a follow-up.
+- **Ticket creation is one-way.** Issues can be created in one configured
+  Jira/Linear/GitHub target and their link is stored; VulnBoard does not poll
+  state, sync comments or close findings from the ticket. See
+  [Ticket creation](#ticket-creation) for credentials and limitations.
 - **Queue filtering/pagination:** DB filters (`status`, `severity`, `owner`,
   `kev`, `cve`, `engagementId`) run in SQL; `overdue` and priority sorting run
   in memory over the filtered set. This is appropriate for a consultant's
-  tenant but would need SQL-side scoring for very large datasets.
+  tenant but would need SQL-side scoring for very large datasets. The UI
+  requests the API's default page (100 items) and has no paging controls; use
+  the filters to narrow a larger queue.
 - **One evidence record per finding.** VulnBoard stores evidence as one text
   field; multiple attachments per finding are not modelled yet.
 - **Asset granularity is the engagement scope.** Per-finding assets (host,
   endpoint, file) are not stored separately.
-- **No frontend UI yet.** The remediation workflow is API-first; the existing
-  engagement detail view still creates reports as before. A remediation panel
-  is the natural next UI increment.
+- **The remediation UI covers the queue and workspace, not report authoring.**
+  Findings created from reports appear in the queue; the engagement detail view
+  still edits draft findings for report generation. Bulk actions and
+  per-finding evidence attachments are not modelled.
 - **Activity retention:** the detail endpoint returns the latest 200 events.
