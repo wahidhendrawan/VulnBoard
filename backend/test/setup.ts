@@ -19,6 +19,14 @@ export const mockDb: any = {
   },
   finding: {
     create: jest.fn(),
+    findMany: jest.fn(),
+    findFirst: jest.fn(),
+    update: jest.fn(),
+  },
+  findingActivity: {
+    findMany: jest.fn(),
+    create: jest.fn(),
+    createMany: jest.fn(),
   },
   findingTemplate: {
     findMany: jest.fn(),

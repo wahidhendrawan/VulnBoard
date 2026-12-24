@@ -8,6 +8,30 @@ jobs:
       - run: docker compose config --quiet
         env:
           JWT_SECRET: config-validation-only
+  test:
+    runs-on: ubuntu-latest
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+      DATABASE_URL: "file:./test.db"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Generate Prisma client
+        working-directory: backend
+        run: npx prisma generate
+      - name: Type-check backend
+        working-directory: backend
+        run: npm run build
+      - name: Test backend
+        working-directory: backend
+        run: npm test
   lint:
     runs-on: ubuntu-latest
     steps:

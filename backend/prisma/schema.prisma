@@ -8,31 +8,32 @@ datasource db {
 }
 
 model Tenant {
-  id               String            @id @default(cuid())
-  slug             String            @unique
-  name             String
-  createdAt        DateTime          @default(now())
-  users            User[]
-  engagements      Engagement[]
-  findings         Finding[]
-  findingTemplates FindingTemplate[]
-  reports          Report[]
-  auditLogs        AuditLog[]
+  id                String            @id @default(cuid())
+  slug              String            @unique
+  name              String
+  createdAt         DateTime          @default(now())
+  users             User[]
+  engagements       Engagement[]
+  findings          Finding[]
+  findingActivities FindingActivity[]
+  findingTemplates  FindingTemplate[]
+  reports           Report[]
+  auditLogs         AuditLog[]
 }
 
 model User {
-  id           String     @id @default(cuid())
-  email        String     @unique
+  id           String       @id @default(cuid())
+  email        String       @unique
   password     String
   name         String
   company      String?
-  tenantId     String     @default("default")
-  tenant       Tenant     @relation(fields: [tenantId], references: [id])
-  roles        String     @default("[\"viewer\"]")
-  authProvider String     @default("local")
+  tenantId     String       @default("default")
+  tenant       Tenant       @relation(fields: [tenantId], references: [id])
+  roles        String       @default("[\"viewer\"]")
+  authProvider String       @default("local")
   oidcIssuer   String?
   oidcSubject  String?
-  createdAt    DateTime   @default(now())
+  createdAt    DateTime     @default(now())
   engagements  Engagement[]
   auditLogs    AuditLog[]
 
@@ -66,28 +67,70 @@ model Engagement {
 }
 
 model Finding {
-  id             String     @id @default(cuid())
-  engagementId   String
-  engagement     Engagement @relation(fields: [engagementId], references: [id], onDelete: Cascade)
-  tenantId       String     @default("default")
-  tenant         Tenant     @relation(fields: [tenantId], references: [id])
-  title          String
-  severity       String
-  controlId      String?
-  description    String?
-  impact         String?
-  evidence       String?
-  recommendation String?
-  createdAt      DateTime   @default(now())
+  id              String            @id @default(cuid())
+  engagementId    String
+  engagement      Engagement        @relation(fields: [engagementId], references: [id], onDelete: Cascade)
+  tenantId        String            @default("default")
+  tenant          Tenant            @relation(fields: [tenantId], references: [id])
+  title           String
+  severity        String
+  controlId       String?
+  description     String?
+  impact          String?
+  evidence        String?
+  recommendation  String?
+  cve             String?
+  status          String            @default("open")
+  retestStatus    String            @default("not_requested")
+  owner           String?
+  dueDate         DateTime?
+  remediationNote String?
+  ticketProvider  String?
+  ticketKey       String?
+  ticketUrl       String?
+  cvssVersion     String?
+  cvssScore       Float?
+  cvssVector      String?
+  epssScore       Float?
+  epssPercentile  Float?
+  epssUpdatedAt   DateTime?
+  kevListed       Boolean           @default(false)
+  kevDueDate      DateTime?
+  kevRansomware   Boolean           @default(false)
+  resolvedAt      DateTime?
+  retestedAt      DateTime?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @default(now()) @updatedAt
+  activities      FindingActivity[]
 
   @@index([tenantId, createdAt(sort: Desc)])
+  @@index([tenantId, status])
+  @@index([tenantId, cve])
+  @@index([engagementId, status])
   @@index([engagementId])
 }
 
+model FindingActivity {
+  id         String   @id @default(cuid())
+  findingId  String
+  finding    Finding  @relation(fields: [findingId], references: [id], onDelete: Cascade)
+  tenantId   String
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
+  actorId    String?
+  actorEmail String?
+  action     String
+  note       String?
+  metadata   String?
+  createdAt  DateTime @default(now())
+
+  @@index([findingId, createdAt(sort: Desc)])
+  @@index([tenantId, createdAt(sort: Desc)])
+}
+
 model FindingTemplate {
-  id             String    @id @default(cuid())
+  id             String   @id @default(cuid())
   tenantId       String?
-  tenant         Tenant?   @relation(fields: [tenantId], references: [id])
+  tenant         Tenant?  @relation(fields: [tenantId], references: [id])
   title          String
   severity       String
   controlId      String?
@@ -95,8 +138,8 @@ model FindingTemplate {
   impact         String
   recommendation String
   category       String?
-  language       String    @default("en")
-  createdAt      DateTime  @default(now())
+  language       String   @default("en")
+  createdAt      DateTime @default(now())
 
   @@index([tenantId, language, category])
   @@index([language, category])
@@ -117,21 +160,21 @@ model Report {
 }
 
 model AuditLog {
-  id            String   @id @default(cuid())
-  actorId       String?
-  actor         User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
-  actorSub      String
-  actorEmail    String?
-  tenantId      String
-  tenant        Tenant   @relation(fields: [tenantId], references: [id])
-  action        String
-  resourceType  String?
-  resourceId    String?
-  status        String
-  ipAddress     String?
-  userAgent     String?
-  metadata      String?
-  createdAt     DateTime @default(now())
+  id           String   @id @default(cuid())
+  actorId      String?
+  actor        User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  actorSub     String
+  actorEmail   String?
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id])
+  action       String
+  resourceType String?
+  resourceId   String?
+  status       String
+  ipAddress    String?
+  userAgent    String?
+  metadata     String?
+  createdAt    DateTime @default(now())
 
   @@index([tenantId, createdAt(sort: Desc)])
   @@index([actorSub, createdAt(sort: Desc)])

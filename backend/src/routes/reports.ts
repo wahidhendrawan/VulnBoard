@@ -22,7 +22,19 @@ router.post('/', requireAuth, requireRole('editor'), async (req: AuthRequest, re
       userId: req.user!.id,
       tenantId,
       findings: {
-        create: findings.map((finding) => ({ ...finding, tenantId })),
+        create: findings.map((finding) => ({
+          ...finding,
+          tenantId,
+          activities: {
+            create: {
+              tenant: { connect: { id: tenantId } },
+              actorId: req.user!.id,
+              actorEmail: req.user!.email,
+              action: 'finding.created',
+              metadata: JSON.stringify({ source: 'report' }),
+            },
+          },
+        })),
       },
     },
     include: { findings: true },

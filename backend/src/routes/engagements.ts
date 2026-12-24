@@ -3,6 +3,7 @@ import { requireAuth, requireRole, AuthRequest, tenantWhere } from '../middlewar
 import { EngagementSchema } from '../schemas';
 import { db } from '../db';
 import { auditLog } from '../services/audit';
+import { buildSecurityFindingsBundle, SecurityFindingsExportError } from '../services/securityFindingsExport';
 
 const router = Router();
 router.use(requireAuth);
@@ -47,6 +48,44 @@ router.post('/', requireRole('editor'), async (req: AuthRequest, res) => {
     metadata: { project_name: engagement.projectName },
   });
   res.status(201).json(engagement);
+});
+
+router.get('/:id/export/security-findings', async (req: AuthRequest, res) => {
+  const allTenants = allTenantsRequested(req);
+  const engagement = await db.engagement.findFirst({
+    where: { id: req.params.id, ...tenantWhere(req.user!, allTenants) },
+    include: { findings: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
+  });
+  if (!engagement) {
+    res.status(404).json({ message: 'Not found' });
+    return;
+  }
+
+  try {
+    const bundle = buildSecurityFindingsBundle({ engagement, findings: engagement.findings });
+    const safeId = engagement.id.replace(/[^A-Za-z0-9_-]/g, '_');
+    await auditLog(req, {
+      action: 'engagement.export_security_findings',
+      status: 'succeeded',
+      actor: req.user,
+      resourceType: 'engagement',
+      resourceId: engagement.id,
+      metadata: {
+        finding_count: bundle.findings.length,
+        evidence_count: bundle.evidence.length,
+        cross_tenant: allTenants,
+      },
+    });
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="vulnboard-${safeId}-security-findings.json"`);
+    res.send(`${JSON.stringify(bundle, null, 2)}\n`);
+  } catch (error) {
+    if (error instanceof SecurityFindingsExportError) {
+      res.status(error.statusCode).json({ message: error.message });
+      return;
+    }
+    throw error;
+  }
 });
 
 router.get('/:id', async (req: AuthRequest, res) => {
