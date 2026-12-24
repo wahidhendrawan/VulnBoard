@@ -11,6 +11,7 @@ import engagementsRouter from './routes/engagements';
 import pdfRouter from './routes/pdf';
 import scannerRouter from './routes/scanner';
 import findingTemplatesRouter from './routes/findingTemplates';
+import findingsRouter from './routes/findings';
 import { assertJwtSecret } from './middleware/auth';
 
 export const app = express();
@@ -74,6 +75,7 @@ app.use('/api/frameworks', frameworksRouter);
 app.use('/api/templates', templatesRouter);
 app.use('/api/reports', reportsRouter);
 app.use('/api/engagements', engagementsRouter);
+app.use('/api/findings', findingsRouter);
 app.use('/api/reports', pdfRouter);
 app.use('/api/scanner', scannerRouter);
 app.use('/api/finding-templates', findingTemplatesRouter);

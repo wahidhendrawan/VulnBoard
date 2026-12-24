@@ -107,6 +107,62 @@ jobs:
           head -c 5 report.pdf | grep -q '%PDF-' || { echo "::error::PDF export failed"; exit 1; }
           echo "PDF OK ($(wc -c < report.pdf) bytes)"
 
+      - name: Smoke check - remediation tracking and security-findings export
+        run: |
+          BASE=http://localhost:4000
+          TOKEN=$(curl -fsS -X POST "$BASE/api/auth/login" \
+            -H "Content-Type: application/json" \
+            -d '{"email":"smoke@test.local","password":"smoke123456"}' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+          ENG_ID=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/engagements" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')
+          FINDING_ID=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/engagements/$ENG_ID" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["findings"][0]["id"])')
+          echo "Engagement $ENG_ID finding $FINDING_ID"
+
+          echo "=== Resolving without a passed retest must be rejected ==="
+          CODE=$(curl -s -o workflow-error.json -w '%{http_code}' -X PATCH "$BASE/api/findings/$FINDING_ID" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"status":"resolved"}')
+          cat workflow-error.json; echo ""
+          [ "$CODE" = "400" ] || { echo "::error::Expected 400 when resolving without retest, got $CODE"; exit 1; }
+
+          echo "=== Remediation patch (CVE, CVSS v4, owner, ticket link) ==="
+          curl -fsS -X PATCH "$BASE/api/findings/$FINDING_ID" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"cve":"CVE-2026-12345","owner":"appsec@example.test","cvssVersion":"4.0","cvssVector":"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N","ticketUrl":"https://github.com/acme/smoke/issues/7"}' \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["risk"]["cvss"]["score"]==9.3 and d["risk"]["priority"]["label"]=="P0" and d["ticketProvider"]=="github", d; print("patch OK", d["risk"]["priority"])'
+
+          echo "=== EPSS/KEV enrichment ==="
+          curl -fsS -X POST "$BASE/api/findings/enrich" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"epss":[{"cve":"CVE-2026-12345","score":0.42,"percentile":0.91,"updatedAt":"2026-12-23"}],"kev":[{"cve":"CVE-2026-12345","dueDate":"2026-12-30","ransomware":true}]}' \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["findingsUpdated"]==1 and d["kevUpdated"]==1, d; print("enrich OK", d)'
+
+          echo "=== Passed retest resolves the finding ==="
+          curl -fsS -X POST "$BASE/api/findings/$FINDING_ID/retest" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -d '{"result":"passed","note":"Smoke retest passed."}' \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"]=="resolved" and d["retestStatus"]=="passed" and d["activity"]["action"]=="retest.passed", d; print("retest OK")'
+
+          echo "=== Activity timeline ==="
+          curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/findings/$FINDING_ID" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); actions=[a["action"] for a in d["activities"]]; assert "finding.created" in actions and "risk.enriched" in actions and "retest.passed" in actions, actions; print("activities", actions)'
+
+          echo "=== Export a security-findings v0.1 bundle ==="
+          curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/engagements/$ENG_ID/export/security-findings" -o bundle.json
+          python3 - <<'PY'
+          import json
+          bundle = json.load(open("bundle.json"))
+          assert bundle["schema_version"] == "0.1"
+          assert len(bundle["findings"]) == 1 and len(bundle["evidence"]) == 1
+          finding = bundle["findings"][0]
+          assert finding["status"] == "resolved" and finding["severity"] == "high"
+          assert finding["attributes"]["retest_status"] == "passed"
+          assert finding["attributes"]["kev"]["listed"] is True
+          assert finding["identifiers"]["cve"] == ["CVE-2026-12345"]
+          print("bundle OK", bundle["summary"])
+          PY
+
       - name: Dump logs on failure
         if: failure()
         run: |

@@ -20,6 +20,8 @@ A self-hosted vulnerability management platform for VAPT consultants. Generate p
 | **Persistence** | SQLite via Prisma — all engagements, findings, reports survive restarts |
 | **PDF Export** | One-click PDF via Puppeteer (Chromium headless) |
 | **Scanner Import** | Burp Suite XML, OWASP ZAP JSON, Nmap XML, Nessus (.nessus), Nuclei (JSON) |
+| **Remediation Tracking** | Lifecycle + retest workflow, SLA due dates, priority queue, CVSS v4.0/v3.1 base scoring, EPSS, CISA KEV, ticket links, activity timeline |
+| **Standard Export** | `security-findings` v0.1 bundle export (validated against the shared schemas) |
 | **Findings Library** | 40+ reusable finding templates (EN + ID), searchable by category |
 | **White-label** | Per-engagement logo URL + brand color |
 | **Multi-language** | Reports in English and Bahasa Indonesia |
@@ -62,6 +64,8 @@ cp .env.example .env
 npm install
 npx prisma migrate dev --name init
 npm run db:seed   # optional: seed finding templates + demo user
+npm test          # Jest suite (remediation, CVSS, export schema validation)
+npm run build
 npm run dev
 ```
 
@@ -84,7 +88,7 @@ VulnBoard/
 ├── backend/
 │   ├── Dockerfile
 │   ├── prisma/
-│   │   └── schema.prisma    # User, Engagement, Finding, Report, FindingTemplate
+│   │   └── schema.prisma    # User, Tenant, Engagement, Finding(+Activity), Report, FindingTemplate
 │   └── src/
 │       ├── server.ts        # Express app entry
 │       ├── db.ts            # Prisma singleton
@@ -94,6 +98,7 @@ VulnBoard/
 │       ├── routes/
 │       │   ├── auth.ts      # POST /register, /login
 │       │   ├── engagements.ts
+│       │   ├── findings.ts  # Remediation queue, retest, EPSS/KEV enrichment
 │       │   ├── reports.ts   # Generate + persist report
 │       │   ├── pdf.ts       # GET /reports/:id/pdf
 │       │   ├── scanner.ts   # POST /burp, /zap, /nmap
@@ -101,7 +106,14 @@ VulnBoard/
 │       │   ├── frameworks.ts
 │       │   └── templates.ts
 │       ├── services/
-│       │   └── reportGenerator.ts  # Markdown generation engine
+│       │   ├── reportGenerator.ts       # Markdown generation engine
+│       │   ├── risk.ts                  # Priority, SLA and derived risk view
+│       │   ├── remediation.ts           # Lifecycle rules and change planning
+│       │   ├── cvss.ts                  # CVSS v4.0 / v3.1 base scoring
+│       │   ├── threatIntel.ts           # EPSS/KEV snapshot builder
+│       │   └── securityFindingsExport.ts # security-findings v0.1 bundle
+│       ├── scripts/
+│       │   └── buildThreatIntel.ts      # CLI: EPSS CSV + KEV JSON -> snapshot
 │       ├── data/
 │       │   ├── frameworks.ts      # 5 frameworks, 67+ controls
 │       │   ├── templates.ts       # 8 report templates (EN + ID)
@@ -144,6 +156,53 @@ VulnBoard/
 | POST | `/api/scanner/nessus` | Yes | Import Nessus (.nessus) |
 | POST | `/api/scanner/nuclei` | Yes | Import Nuclei JSON |
 | GET | `/api/finding-templates` | No | List finding templates |
+| GET | `/api/findings` | Yes | List remediation queue (filters, priority sort, summary) |
+| GET | `/api/findings/:id` | Yes | Finding detail with derived risk and activity timeline |
+| GET | `/api/findings/:id/activity` | Yes | Remediation activity feed |
+| PATCH | `/api/findings/:id` | Yes | Update lifecycle, retest, owner, ticket, CVSS/EPSS/KEV |
+| POST | `/api/findings/:id/retest` | Yes | Record a passed/failed retest outcome |
+| POST | `/api/findings/enrich` | Yes | Import an EPSS/KEV snapshot for findings with matching CVE |
+| GET | `/api/engagements/:id/export/security-findings` | Yes | Download a `security-findings` v0.1 bundle |
+
+---
+
+## Remediation Tracking & Standard Export
+
+Findings created from reports (or written directly) can be worked through a
+lifecycle with retest validation, owners, due dates, ticket links, CVSS
+scoring, and EPSS/CISA KEV enrichment. A finding can only be resolved after a
+passed retest; accepted and false-positive outcomes require a note. The
+`/api/findings` queue derives an explainable priority (`P0`–`P3`) and SLA
+status from severity, CVSS, EPSS, and KEV, and records every change in a
+`FindingActivity` timeline.
+
+```bash
+# flag a finding, score a CVSS v4.0 vector, and link a ticket
+curl -X PATCH http://localhost:4000/api/findings/$FINDING_ID \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"cve":"CVE-2026-12345","cvssVersion":"4.0","cvssVector":"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N","ticketUrl":"https://github.com/acme/portal/issues/7"}'
+
+# build and import an EPSS + CISA KEV snapshot (feeds downloaded separately)
+node backend/dist/scripts/buildThreatIntel.js --epss epss.csv --kev kev.json -o snapshot.json
+curl -X POST http://localhost:4000/api/findings/enrich \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  --data-binary @snapshot.json
+
+# resolve after a passed retest and export the standard bundle
+curl -X POST http://localhost:4000/api/findings/$FINDING_ID/retest \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"result":"passed","note":"Verified fixed on staging."}'
+curl -H "Authorization: Bearer $TOKEN" \
+  http://localhost:4000/api/engagements/$ENGAGEMENT_ID/export/security-findings \
+  -o bundle.json
+```
+
+See [docs/remediation.md](docs/remediation.md) for the priority formula, SLA
+table, workflow rules, EPSS/KEV snapshot format, CVSS support, field mapping
+of the `security-findings` export, and current limitations.
+
+> CI runs the backend test suite and type-check, and the Docker Compose smoke
+> test exercises the remediation workflow and bundle export end to end.
 
 ---
 
