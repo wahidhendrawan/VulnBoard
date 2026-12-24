@@ -76,9 +76,8 @@ function inferTicketProvider(ticketUrl: string): TicketProvider {
   try {
     const url = new URL(ticketUrl);
     const host = url.hostname.toLowerCase();
-    const path = url.pathname.toLowerCase();
     if (host === 'github.com' || host === 'www.github.com') return 'github';
-    if (host.endsWith('atlassian.net') || path.includes('/browse/') || path.includes('/jira')) return 'jira';
+    if (host === 'atlassian.net' || host.endsWith('.atlassian.net')) return 'jira';
     if (host === 'linear.app' || host.endsWith('.linear.app')) return 'linear';
     return 'other';
   } catch {

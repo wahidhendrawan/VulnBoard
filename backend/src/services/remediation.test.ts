@@ -87,6 +87,8 @@ describe('prepareRemediationUpdate — ownership, SLA and tickets', () => {
     });
     expect(prepareRemediationUpdate(makeExisting(), { ticketUrl: 'https://linear.app/acme/issue/SEC-9' }, now).data.ticketProvider).toBe('linear');
     expect(prepareRemediationUpdate(makeExisting(), { ticketUrl: 'https://tickets.example.test/1' }, now).data.ticketProvider).toBe('other');
+    expect(prepareRemediationUpdate(makeExisting(), { ticketUrl: 'https://evil-atlassian.net/browse/SEC-1' }, now).data.ticketProvider).toBe('other');
+    expect(prepareRemediationUpdate(makeExisting(), { ticketUrl: 'https://jira.example.test/browse/SEC-1', ticketProvider: 'jira' }, now).data.ticketProvider).toBe('jira');
 
     const linked = prepareRemediationUpdate(makeExisting(), { ticketUrl: 'https://github.com/acme/app/issues/12' }, now);
     expect(linked.action).toBe('ticket.linked');

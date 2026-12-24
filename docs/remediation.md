@@ -62,8 +62,9 @@ them too:
 7. Removing `ticketUrl` clears `ticketProvider` and `ticketKey` unless they
    are supplied in the same request. When a ticket URL is added without a
    provider, the provider is inferred from the host:
-   `github.com` → `github`, `*.atlassian.net` / `/browse/` / `/jira` → `jira`,
-   `*.linear.app` → `linear`, anything else → `other`.
+   `github.com` → `github`, `*.atlassian.net` → `jira`,
+   `*.linear.app` → `linear`, anything else (including self-hosted Jira) →
+   `other`. Set `ticketProvider` explicitly for self-hosted URLs.
 8. Patching a nullable field with `null` clears it; omitting the field keeps
    the stored value. Unknown fields are rejected with HTTP 400.
 
