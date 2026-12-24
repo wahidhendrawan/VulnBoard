@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { CVSS_VERSIONS } from './services/cvss';
+import { TICKET_CREATION_PROVIDERS } from './services/ticketProviders';
 import {
   REMEDIATION_STATUSES,
   RETEST_STATUSES,
@@ -118,6 +119,15 @@ export const FindingRemediationPatchSchema = z.object({
 export const FindingRetestSchema = z.object({
   result: z.enum(['passed', 'failed']),
   note: z.string().trim().min(1).max(4000).optional(),
+}).strict();
+
+/**
+ * POST /api/findings/:id/ticket body. The provider is optional when exactly one
+ * provider is configured in the environment; destination URLs and tokens are
+ * never accepted from the request.
+ */
+export const FindingTicketCreateSchema = z.object({
+  provider: z.enum(TICKET_CREATION_PROVIDERS).optional(),
 }).strict();
 
 const ThreatIntelEpssEntrySchema = z.object({

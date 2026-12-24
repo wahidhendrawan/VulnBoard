@@ -10,6 +10,18 @@ services:
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env (openssl rand -hex 32)}
       ALLOWED_ORIGIN: ${ALLOWED_ORIGIN:-http://localhost:5173}
       PORT: 4000
+      # Optional ticket creation providers (see .env.example); empty disables a provider.
+      GITHUB_TICKET_TOKEN: ${GITHUB_TICKET_TOKEN:-}
+      GITHUB_TICKET_REPO: ${GITHUB_TICKET_REPO:-}
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_PROJECT_KEY: ${JIRA_PROJECT_KEY:-}
+      JIRA_ISSUE_TYPE: ${JIRA_ISSUE_TYPE:-}
+      JIRA_ALLOW_HTTP: ${JIRA_ALLOW_HTTP:-}
+      LINEAR_API_KEY: ${LINEAR_API_KEY:-}
+      LINEAR_TEAM_ID: ${LINEAR_TEAM_ID:-}
+      VULNBOARD_PUBLIC_URL: ${VULNBOARD_PUBLIC_URL:-}
     volumes:
       - db_data:/app/data
       - reports_data:/app/data/reports

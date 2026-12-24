@@ -6,9 +6,18 @@ import { auditLog } from '../services/audit';
 import {
   FindingRemediationPatchSchema,
   FindingRetestSchema,
+  FindingTicketCreateSchema,
   ListFindingsQuerySchema,
   ThreatIntelSnapshotSchema,
 } from '../schemas';
+import {
+  createTicket,
+  resolveTicketProvider,
+  ticketProviderStatus,
+  TicketError,
+  TicketProviderConfigError,
+  TicketProviderRequestError,
+} from '../services/ticketProviders';
 import {
   prepareRemediationUpdate,
   prepareRetestUpdate,
@@ -334,6 +343,124 @@ router.post('/enrich', requireRole('editor'), async (req: AuthRequest, res) => {
     kevUpdated,
     unchanged,
   });
+});
+
+/* ── GET /api/findings/ticket-providers — provider configuration ──────── */
+router.get('/ticket-providers', async (_req: AuthRequest, res) => {
+  res.json({ providers: ticketProviderStatus(process.env) });
+});
+
+/* ── POST /api/findings/:id/ticket — create a Jira/Linear/GitHub issue ─── */
+router.post('/:id/ticket', requireRole('editor'), async (req: AuthRequest, res) => {
+  const parsed = FindingTicketCreateSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ message: parsed.error.issues[0].message });
+    return;
+  }
+  const finding = await findScopedFinding(req, req.params.id, true) as FindingWithEngagement | null;
+  if (!finding) {
+    res.status(404).json({ message: 'Not found' });
+    return;
+  }
+  if (finding.ticketUrl) {
+    res.status(409).json({
+      message: 'This finding is already linked to a ticket. Update the existing link with PATCH /api/findings/:id.',
+      ticketProvider: finding.ticketProvider ?? null,
+      ticketKey: finding.ticketKey ?? null,
+      ticketUrl: finding.ticketUrl,
+    });
+    return;
+  }
+
+  let provider;
+  try {
+    provider = resolveTicketProvider(parsed.data.provider, process.env);
+  } catch (error) {
+    if (error instanceof TicketProviderConfigError) {
+      res.status(error.statusCode).json({ message: error.message, missing: error.missing });
+      return;
+    }
+    if (error instanceof TicketError) {
+      res.status(error.statusCode).json({ message: error.message });
+      return;
+    }
+    throw error;
+  }
+
+  let ticket;
+  try {
+    ticket = await createTicket(provider, finding);
+  } catch (error) {
+    if (error instanceof TicketProviderConfigError) {
+      res.status(error.statusCode).json({ message: error.message, missing: error.missing });
+      return;
+    }
+    if (error instanceof TicketError) {
+      res.status(error.statusCode).json({
+        message: error.message,
+        provider: error instanceof TicketProviderRequestError ? error.provider : provider,
+      });
+      return;
+    }
+    throw error;
+  }
+
+  const now = new Date();
+  let update: RemediationUpdate;
+  try {
+    update = prepareRemediationUpdate(
+      toRemediationFinding(finding),
+      { ticketProvider: ticket.provider, ticketKey: ticket.key, ticketUrl: ticket.url },
+      now,
+    );
+  } catch (error) {
+    if (error instanceof RemediationValidationError) {
+      res.status(400).json({ message: error.message });
+      return;
+    }
+    throw error;
+  }
+
+  const { updated, activity } = await db.$transaction(async (tx) => {
+    const updatedFinding = await tx.finding.update({ where: { id: finding.id }, data: update.data }) as FindingWithEngagement;
+    const createdActivity = await tx.findingActivity.create({
+      data: {
+        findingId: finding.id,
+        tenantId: finding.tenantId,
+        actorId: req.user!.id,
+        actorEmail: req.user!.email,
+        action: 'ticket.created',
+        note: null,
+        metadata: JSON.stringify({
+          ...update.metadata,
+          ticket: {
+            provider: ticket.provider,
+            key: ticket.key,
+            url: ticket.url,
+            title: ticket.title,
+            truncated: ticket.truncated,
+          },
+        }),
+      },
+    }) as ActivityRecord;
+    return { updated: updatedFinding, activity: createdActivity };
+  });
+  const merged = { ...finding, ...updated } as FindingWithEngagement;
+
+  await auditLog(req, {
+    action: 'finding.ticket_create',
+    status: 'succeeded',
+    actor: req.user,
+    resourceType: 'finding',
+    resourceId: finding.id,
+    metadata: {
+      engagement_id: finding.engagementId,
+      provider: ticket.provider,
+      ticket_key: ticket.key,
+    },
+  });
+
+  res.status(201).json({ ...withRisk(merged, now), activity: serializeActivity(activity), ticket });
 });
 
 /* ── GET /api/findings/:id — finding detail + timeline ─────────────────── */

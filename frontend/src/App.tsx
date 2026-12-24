@@ -5,6 +5,7 @@ import { useAuth } from './AuthContext';
 import ProtectedRoute from './ProtectedRoute';
 import Login from './pages/Login';
 import Register from './pages/Register';
+import RemediationPage from './pages/Remediation';
 import SeverityBadge from './components/SeverityBadge';
 import { engagementsApi, frameworksApi, templatesApi, reportsApi, findingTemplatesApi, scannerApi } from './api';
 import type { Engagement, Framework, Template, FindingInput, FindingTemplate } from './types';
@@ -16,6 +17,7 @@ const Header: React.FC = () => {
     <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 20px', borderBottom: '1px solid #e5e7eb', background: '#1e293b', color: '#fff' }}>
       <Link to="/" style={{ color: '#fff', textDecoration: 'none', fontWeight: 700, fontSize: 18 }}>VulnBoard</Link>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <Link to="/remediation" style={{ color: '#cbd5e1', textDecoration: 'none', fontSize: 13 }}>Remediation</Link>
         <span style={{ fontSize: 13 }}>{user?.name}</span>
         <button onClick={() => { logout(); nav('/login'); }} style={{ background: '#475569', color: '#fff', border: 'none', borderRadius: 4, padding: '5px 10px', cursor: 'pointer', fontSize: 12 }}>Logout</button>
       </div>
@@ -166,6 +168,9 @@ const EngagementDetail: React.FC = () => {
         </div>
         <p style={{ color: '#6b7280', fontSize: 13 }}>{engagement.clientName} · {engagement.testingType} · {engagement.methodology}</p>
         <p style={{ fontSize: 13 }}><strong>Scope:</strong> {engagement.scope}</p>
+        <p style={{ fontSize: 13, marginTop: -6 }}>
+          <Link to={`/remediation?engagementId=${engagement.id}`}>Open remediation queue →</Link>
+        </p>
 
         {/* Findings */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', margin: '16px 0 8px' }}>
@@ -274,6 +279,7 @@ const App: React.FC = () => (
     <Route path="/" element={<ProtectedRoute><><Header /><Dashboard /></></ProtectedRoute>} />
     <Route path="/engagements/new" element={<ProtectedRoute><><Header /><NewEngagement /></></ProtectedRoute>} />
     <Route path="/engagements/:id" element={<ProtectedRoute><><Header /><EngagementDetail /></></ProtectedRoute>} />
+    <Route path="/remediation" element={<ProtectedRoute><><Header /><RemediationPage /></></ProtectedRoute>} />
   </Routes>
 );
 

@@ -126,11 +126,27 @@ jobs:
           cat workflow-error.json; echo ""
           [ "$CODE" = "400" ] || { echo "::error::Expected 400 when resolving without retest, got $CODE"; exit 1; }
 
+          echo "=== Ticket providers are reported as unconfigured without credentials ==="
+          curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/findings/ticket-providers" \
+            | python3 -c 'import json,sys; providers=json.load(sys.stdin)["providers"]; assert [p["provider"] for p in providers]==["github","jira","linear"] and all(not p["configured"] and p["missing"] for p in providers), providers; print("ticket providers OK")'
+
+          echo "=== Creating a ticket without provider credentials is rejected with 503 ==="
+          CODE=$(curl -s -o ticket-error.json -w '%{http_code}' -X POST "$BASE/api/findings/$FINDING_ID/ticket" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}')
+          cat ticket-error.json; echo ""
+          [ "$CODE" = "503" ] || { echo "::error::Expected 503 when no ticket provider is configured, got $CODE"; exit 1; }
+
           echo "=== Remediation patch (CVE, CVSS v4, owner, ticket link) ==="
           curl -fsS -X PATCH "$BASE/api/findings/$FINDING_ID" \
             -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
             -d '{"cve":"CVE-2026-12345","owner":"appsec@example.test","cvssVersion":"4.0","cvssVector":"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N","ticketUrl":"https://github.com/acme/smoke/issues/7"}' \
             | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["risk"]["cvss"]["score"]==9.3 and d["risk"]["priority"]["label"]=="P0" and d["ticketProvider"]=="github", d; print("patch OK", d["risk"]["priority"])'
+
+          echo "=== A finding that is already linked refuses a second ticket creation ==="
+          CODE=$(curl -s -o ticket-conflict.json -w '%{http_code}' -X POST "$BASE/api/findings/$FINDING_ID/ticket" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"provider":"github"}')
+          cat ticket-conflict.json; echo ""
+          [ "$CODE" = "409" ] || { echo "::error::Expected 409 when the finding already has a ticket, got $CODE"; exit 1; }
 
           echo "=== EPSS/KEV enrichment ==="
           curl -fsS -X POST "$BASE/api/findings/enrich" \

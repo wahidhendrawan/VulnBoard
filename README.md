@@ -20,7 +20,9 @@ A self-hosted vulnerability management platform for VAPT consultants. Generate p
 | **Persistence** | SQLite via Prisma — all engagements, findings, reports survive restarts |
 | **PDF Export** | One-click PDF via Puppeteer (Chromium headless) |
 | **Scanner Import** | Burp Suite XML, OWASP ZAP JSON, Nmap XML, Nessus (.nessus), Nuclei (JSON) |
-| **Remediation Tracking** | Lifecycle + retest workflow, SLA due dates, priority queue, CVSS v4.0/v3.1 base scoring, EPSS, CISA KEV, ticket links, activity timeline |
+| **Remediation Tracking** | Lifecycle + retest workflow, SLA due dates, priority queue, CVSS v4.0/v3.1 base scoring, EPSS, CISA KEV, activity timeline |
+| **Remediation UI** | Queue with summary cards, filters and SLA badges; finding workspace for owner/due date/status/note, retest actions, ticket links and timeline |
+| **Ticket Creation** | Create Jira, Linear or GitHub issues from a finding with its remediation context; stores the ticket link and audits the action |
 | **Standard Export** | `security-findings` v0.1 bundle export (validated against the shared schemas) |
 | **Findings Library** | 40+ reusable finding templates (EN + ID), searchable by category |
 | **White-label** | Per-engagement logo URL + brand color |
@@ -74,7 +76,10 @@ npm run dev
 ```bash
 cd frontend
 npm install
-npm run dev
+npm run dev       # UI on http://localhost:5173
+npm run typecheck
+npm test          # Vitest + Testing Library (remediation UI)
+npm run build
 ```
 
 ---
@@ -111,6 +116,7 @@ VulnBoard/
 │       │   ├── remediation.ts           # Lifecycle rules and change planning
 │       │   ├── cvss.ts                  # CVSS v4.0 / v3.1 base scoring
 │       │   ├── threatIntel.ts           # EPSS/KEV snapshot builder
+│       │   ├── ticketProviders.ts       # Jira/Linear/GitHub ticket creation
 │       │   └── securityFindingsExport.ts # security-findings v0.1 bundle
 │       ├── scripts/
 │       │   └── buildThreatIntel.ts      # CLI: EPSS CSV + KEV JSON -> snapshot
@@ -129,7 +135,8 @@ VulnBoard/
         ├── App.tsx          # Router + layout
         ├── pages/
         │   ├── Login.tsx
-        │   └── Register.tsx
+        │   ├── Register.tsx
+        │   └── Remediation.tsx      # remediation queue and finding workspace
         └── components/
             └── SeverityBadge.tsx
 ```
@@ -161,6 +168,8 @@ VulnBoard/
 | GET | `/api/findings/:id/activity` | Yes | Remediation activity feed |
 | PATCH | `/api/findings/:id` | Yes | Update lifecycle, retest, owner, ticket, CVSS/EPSS/KEV |
 | POST | `/api/findings/:id/retest` | Yes | Record a passed/failed retest outcome |
+| GET | `/api/findings/ticket-providers` | Yes | Which Jira/Linear/GitHub providers are configured (missing variable names only) |
+| POST | `/api/findings/:id/ticket` | Yes | Create a Jira/Linear/GitHub issue and link it to the finding |
 | POST | `/api/findings/enrich` | Yes | Import an EPSS/KEV snapshot for findings with matching CVE |
 | GET | `/api/engagements/:id/export/security-findings` | Yes | Download a `security-findings` v0.1 bundle |
 
@@ -197,12 +206,35 @@ curl -H "Authorization: Bearer $TOKEN" \
   -o bundle.json
 ```
 
-See [docs/remediation.md](docs/remediation.md) for the priority formula, SLA
-table, workflow rules, EPSS/KEV snapshot format, CVSS support, field mapping
-of the `security-findings` export, and current limitations.
+Open **Remediation** in the header (or "Open remediation queue" from an
+engagement) to work the queue: filter by status/severity/KEV/SLA, update the
+owner, due date, status and note, request or record retests, follow the
+timeline, and create a ticket when a provider is configured.
 
-> CI runs the backend test suite and type-check, and the Docker Compose smoke
-> test exercises the remediation workflow and bundle export end to end.
+```bash
+# check which ticket providers are configured
+curl -H "Authorization: Bearer $TOKEN" http://localhost:4000/api/findings/ticket-providers
+
+# create a Jira/Linear/GitHub issue and link it to the finding
+curl -X POST http://localhost:4000/api/findings/$FINDING_ID/ticket \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"provider": "jira"}'
+```
+
+Ticket credentials come from the backend environment (`GITHUB_TICKET_*`,
+`JIRA_*`, `LINEAR_*`); set one provider, or several and choose per request.
+Nothing is sent to a provider until an editor clicks "Create ... issue" or
+calls the endpoint.
+
+See [docs/remediation.md](docs/remediation.md) for the priority formula, SLA
+table, workflow rules, ticket creation, the remediation UI, EPSS/KEV snapshot
+format, CVSS support, field mapping of the `security-findings` export, and
+current limitations.
+
+> CI runs the backend test suite and type-check, the frontend type-check,
+> Vitest suite and production build, and the Docker Compose smoke test
+> exercises the remediation workflow, ticket configuration checks and bundle
+> export end to end.
 
 ---
 
@@ -224,6 +256,11 @@ of the `security-findings` export, and current limitations.
 | `ALLOWED_ORIGIN` | `http://localhost:5173` | CORS allowed origin |
 | `PORT` | `4000` | Backend port |
 | `VITE_API_BASE` | `/api` | Frontend API base (build-time); `/api` goes through the nginx proxy |
+| `GITHUB_TICKET_TOKEN` / `GITHUB_TICKET_REPO` | — | Optional: GitHub token (`issues: write`) and target `owner/repo` for ticket creation |
+| `JIRA_BASE_URL` / `JIRA_EMAIL` / `JIRA_API_TOKEN` / `JIRA_PROJECT_KEY` | — | Optional: Jira base URL (`https://...`), account email, API token and project key |
+| `JIRA_ISSUE_TYPE` / `JIRA_ALLOW_HTTP` | `Task` / `false` | Optional: Jira issue type; allow plain http only for a trusted self-hosted Jira |
+| `LINEAR_API_KEY` / `LINEAR_TEAM_ID` | — | Optional: Linear personal API key and target team id |
+| `VULNBOARD_PUBLIC_URL` | — | Optional: browser URL used for ticket backlinks to `/remediation?finding=<id>` |
 
 ---
 
@@ -233,7 +270,7 @@ of the `security-findings` export, and current limitations.
 - **Auth**: JWT (`jsonwebtoken`) + bcryptjs
 - **Validation**: Zod
 - **PDF**: Puppeteer (Chromium headless, pre-installed in Docker)
-- **Frontend**: React 18 · Vite · TypeScript · react-router-dom · axios
+- **Frontend**: React 18 · Vite · TypeScript · react-router-dom · axios · Vitest + Testing Library
 - **Containerization**: Docker Compose · nginx-unprivileged (frontend) · node:24-slim (backend), both non-root
 
 ## Security
