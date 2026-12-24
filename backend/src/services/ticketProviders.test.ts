@@ -181,6 +181,11 @@ describe('buildTicketPayload', () => {
     expect(payload.body).not.toContain('open in VulnBoard');
   });
 
+  it('escapes backslashes and pipes in Markdown table cells', () => {
+    const payload = buildTicketPayload(makeFinding({ owner: 'team\\ops|platform' }), { now: NOW });
+    expect(payload.body).toContain('| Owner | team\\\\ops\\|platform |');
+  });
+
   it('caps the title and truncates oversized evidence bodies', () => {
     const payload = buildTicketPayload(makeFinding({
       title: `Very long ${'x'.repeat(400)}`,

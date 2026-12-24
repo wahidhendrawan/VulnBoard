@@ -110,7 +110,9 @@ function singleLine(value: string): string {
 }
 
 function cell(value: string): string {
-  return singleLine(value).replace(/\|/g, '\\|');
+  // Escape backslashes before pipes so a value cannot break out of a Markdown
+  // table cell or be misread as an escape sequence.
+  return singleLine(value).replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
 }
 
 function dateOnly(value: string | null | undefined): string | null {
