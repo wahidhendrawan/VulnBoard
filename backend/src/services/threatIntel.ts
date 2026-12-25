@@ -8,20 +8,22 @@
  *    `cveID`, `dueDate` and `knownRansomwareCampaignUse`), or a bare array of
  *    the same objects.
  *
- * Nothing is fetched over the network here; callers download the feeds and
- * pass their paths to the CLI so enrichment works in air-gapped deployments.
+ * Nothing is fetched over the network here; the snapshot converter CLI passes
+ * feed files, and the refresh job (src/services/threatIntelRefresh.ts) fetches
+ * them separately so enrichment also works in air-gapped deployments.
  */
 
 export interface ThreatIntelEpssEntry {
   cve: string;
   score: number;
   percentile: number;
-  updatedAt?: string;
+  /** ISO date string from a feed, or a Date produced by the HTTP request schema. */
+  updatedAt?: string | Date;
 }
 
 export interface ThreatIntelKevEntry {
   cve: string;
-  dueDate?: string | null;
+  dueDate?: string | Date | null;
   ransomware?: boolean;
 }
 
@@ -30,9 +32,22 @@ export interface ThreatIntelSnapshot {
   kev: ThreatIntelKevEntry[];
 }
 
+export interface ThreatIntelFeedCounts {
+  /** Number of data rows in the EPSS feed (before any CVE filter). */
+  epss: number;
+  /** Number of entries in the KEV feed (before any CVE filter). */
+  kev: number;
+}
+
+export interface ScopedThreatIntelSnapshot {
+  snapshot: ThreatIntelSnapshot;
+  feedCounts: ThreatIntelFeedCounts;
+}
+
 const CVE_PATTERN = /^CVE-\d{4}-\d{4,}$/i;
 const ISO_DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_DATETIME_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+const EPSS_SCORE_DATE_PATTERN = /score_date:([^\s,]+)/i;
 
 export class ThreatIntelFormatError extends Error {
   constructor(message: string) {
@@ -91,16 +106,38 @@ function parseCsvLine(line: string): string[] {
   return fields.map((field) => field.trim());
 }
 
-function parseEpssCsv(csv: string): ThreatIntelEpssEntry[] {
+/**
+ * FIRST EPSS publishes the score date in a comment header
+ * (`#model_version:...,score_date:2026-12-24T12:00:20Z`) and the current file
+ * has no `date` column. Use that timestamp as the fallback `updatedAt`; a
+ * malformed comment is ignored rather than failing the whole refresh.
+ */
+function extractEpssScoreDate(csv: string): string | undefined {
+  for (const line of csv.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('#')) continue;
+    const match = EPSS_SCORE_DATE_PATTERN.exec(trimmed);
+    if (!match) continue;
+    try {
+      return normalizeDate(match[1], 'EPSS score_date');
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function parseEpssCsv(csv: string, cveFilter?: ReadonlySet<string>): { entries: ThreatIntelEpssEntry[]; rowCount: number } {
   const rows = csv
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && !line.startsWith('#'));
 
-  if (rows.length === 0) return [];
+  if (rows.length === 0) return { entries: [], rowCount: 0 };
 
   const header = parseCsvLine(rows[0]).map((field) => field.toLowerCase());
   const dataRows = rows.slice(1);
+  const fallbackDate = extractEpssScoreDate(csv);
 
   const cveIndex = header.indexOf('cve');
   const scoreIndex = header.includes('epss') ? header.indexOf('epss') : header.indexOf('score');
@@ -130,13 +167,18 @@ function parseEpssCsv(csv: string): ThreatIntelEpssEntry[] {
     if (dateIndex !== -1 && fields[dateIndex]) {
       const updatedAt = normalizeDate(fields[dateIndex], where);
       if (updatedAt) entry.updatedAt = updatedAt;
+    } else if (fallbackDate) {
+      entry.updatedAt = fallbackDate;
     }
-    entries.set(cve, entry);
+    if (!cveFilter || cveFilter.has(cve)) entries.set(cve, entry);
   });
-  return [...entries.values()].sort((left, right) => left.cve.localeCompare(right.cve));
+  return {
+    entries: [...entries.values()].sort((left, right) => left.cve.localeCompare(right.cve)),
+    rowCount: dataRows.length,
+  };
 }
 
-function parseKevJson(json: string): ThreatIntelKevEntry[] {
+function parseKevJson(json: string, cveFilter?: ReadonlySet<string>): { entries: ThreatIntelKevEntry[]; entryCount: number } {
   let document: unknown;
   try {
     document = JSON.parse(json);
@@ -172,17 +214,49 @@ function parseKevJson(json: string): ThreatIntelKevEntry[] {
     } else if (typeof ransomwareFlag === 'string') {
       entry.ransomware = ransomwareFlag.trim().toLowerCase() === 'known';
     }
-    entries.set(cve, entry);
+    if (!cveFilter || cveFilter.has(cve)) entries.set(cve, entry);
   });
-  return [...entries.values()].sort((left, right) => left.cve.localeCompare(right.cve));
+  return {
+    entries: [...entries.values()].sort((left, right) => left.cve.localeCompare(right.cve)),
+    entryCount: rawList.length,
+  };
 }
 
 /** Build a normalized snapshot from raw EPSS CSV and/or CISA KEV JSON text. */
 export function buildThreatIntelSnapshot(input: { epssCsv?: string; kevJson?: string }): ThreatIntelSnapshot {
-  const epss = input.epssCsv !== undefined ? parseEpssCsv(input.epssCsv) : [];
-  const kev = input.kevJson !== undefined ? parseKevJson(input.kevJson) : [];
+  const epss = input.epssCsv !== undefined ? parseEpssCsv(input.epssCsv).entries : [];
+  const kev = input.kevJson !== undefined ? parseKevJson(input.kevJson).entries : [];
   if (epss.length === 0 && kev.length === 0) {
     throw new ThreatIntelFormatError('No EPSS or KEV entries found in the supplied feed(s)');
   }
   return { epss, kev };
+}
+
+/**
+ * Build a snapshot that keeps only entries for the CVEs in `cveFilter`.
+ *
+ * Every feed row is still validated, but only relevant entries are retained so
+ * a refresh can process the full EPSS catalog (400k+ rows) without holding it
+ * in memory. `feedCounts` reports the raw feed sizes: callers use it to tell
+ * "none of our CVEs appear in the feed" apart from an empty or broken feed,
+ * which must not be allowed to clear existing KEV flags.
+ */
+export function buildScopedThreatIntelSnapshot(input: {
+  epssCsv?: string;
+  kevJson?: string;
+  cveFilter: ReadonlySet<string>;
+}): ScopedThreatIntelSnapshot {
+  const epssParsed = input.epssCsv !== undefined
+    ? parseEpssCsv(input.epssCsv, input.cveFilter)
+    : { entries: [], rowCount: 0 };
+  const kevParsed = input.kevJson !== undefined
+    ? parseKevJson(input.kevJson, input.cveFilter)
+    : { entries: [], entryCount: 0 };
+  if (epssParsed.rowCount === 0 && kevParsed.entryCount === 0) {
+    throw new ThreatIntelFormatError('No EPSS or KEV entries found in the supplied feed(s)');
+  }
+  return {
+    snapshot: { epss: epssParsed.entries, kev: kevParsed.entries },
+    feedCounts: { epss: epssParsed.rowCount, kev: kevParsed.entryCount },
+  };
 }

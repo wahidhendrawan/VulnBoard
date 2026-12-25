@@ -23,6 +23,8 @@ A self-hosted vulnerability management platform for VAPT consultants. Generate p
 | **Remediation Tracking** | Lifecycle + retest workflow, SLA due dates, priority queue, CVSS v4.0/v3.1 base scoring, EPSS, CISA KEV, activity timeline |
 | **Remediation UI** | Queue with summary cards, filters and SLA badges; finding workspace for owner/due date/status/note, retest actions, ticket links and timeline |
 | **Ticket Creation** | Create Jira, Linear or GitHub issues from a finding with its remediation context; stores the ticket link and audits the action |
+| **Ticket State Sync** | Poll linked Jira/Linear/GitHub tickets, post remediation comments and auto-close tickets of findings closed in VulnBoard; a closed ticket never auto-resolves a finding |
+| **Scheduled Intel Refresh** | Refresh FIRST EPSS + CISA KEV from the public feeds via CLI, opt-in scheduler, automation endpoint or daily workflow; clears KEV flags that left the catalog |
 | **Standard Export** | `security-findings` v0.1 bundle export (validated against the shared schemas) |
 | **Findings Library** | 40+ reusable finding templates (EN + ID), searchable by category |
 | **White-label** | Per-engagement logo URL + brand color |
@@ -96,14 +98,17 @@ VulnBoard/
 │   │   └── schema.prisma    # User, Tenant, Engagement, Finding(+Activity), Report, FindingTemplate
 │   └── src/
 │       ├── server.ts        # Express app entry
+│       ├── scheduler.ts     # Opt-in in-process refresh/ticket-sync schedule
 │       ├── db.ts            # Prisma singleton
 │       ├── schemas.ts       # Zod validation schemas
 │       ├── middleware/
-│       │   └── auth.ts      # JWT middleware
+│       │   ├── auth.ts      # JWT middleware
+│       │   └── serviceAuth.ts # Static bearer token for /api/automation
 │       ├── routes/
 │       │   ├── auth.ts      # POST /register, /login
 │       │   ├── engagements.ts
 │       │   ├── findings.ts  # Remediation queue, retest, EPSS/KEV enrichment
+│       │   ├── automation.ts # POST /threat-intel/refresh, /tickets/sync
 │       │   ├── reports.ts   # Generate + persist report
 │       │   ├── pdf.ts       # GET /reports/:id/pdf
 │       │   ├── scanner.ts   # POST /burp, /zap, /nmap
@@ -116,10 +121,16 @@ VulnBoard/
 │       │   ├── remediation.ts           # Lifecycle rules and change planning
 │       │   ├── cvss.ts                  # CVSS v4.0 / v3.1 base scoring
 │       │   ├── threatIntel.ts           # EPSS/KEV snapshot builder
+│       │   ├── threatIntelApply.ts      # Validated EPSS/KEV snapshot application
+│       │   ├── threatIntelRefresh.ts    # Feed download, refresh job + scheduler
 │       │   ├── ticketProviders.ts       # Jira/Linear/GitHub ticket creation
+│       │   ├── ticketSync.ts            # Ticket polling, comments and auto-close
+│       │   ├── jobLock.ts               # In-process overlap guard for jobs
 │       │   └── securityFindingsExport.ts # security-findings v0.1 bundle
 │       ├── scripts/
-│       │   └── buildThreatIntel.ts      # CLI: EPSS CSV + KEV JSON -> snapshot
+│       │   ├── buildThreatIntel.ts      # CLI: EPSS CSV + KEV JSON -> snapshot
+│       │   ├── refreshThreatIntel.ts    # CLI: scheduled EPSS/KEV refresh
+│       │   └── syncTickets.ts           # CLI: poll linked tickets once
 │       ├── data/
 │       │   ├── frameworks.ts      # 5 frameworks, 67+ controls
 │       │   ├── templates.ts       # 8 report templates (EN + ID)
@@ -171,6 +182,8 @@ VulnBoard/
 | GET | `/api/findings/ticket-providers` | Yes | Which Jira/Linear/GitHub providers are configured (missing variable names only) |
 | POST | `/api/findings/:id/ticket` | Yes | Create a Jira/Linear/GitHub issue and link it to the finding |
 | POST | `/api/findings/enrich` | Yes | Import an EPSS/KEV snapshot for findings with matching CVE |
+| POST | `/api/automation/threat-intel/refresh` | Service token | Download EPSS/KEV feeds and refresh all tenants (CLI/workflow job) |
+| POST | `/api/automation/tickets/sync` | Service token | Poll linked Jira/Linear/GitHub tickets, comment and auto-close (CLI/workflow job) |
 | GET | `/api/engagements/:id/export/security-findings` | Yes | Download a `security-findings` v0.1 bundle |
 
 ---
@@ -197,6 +210,12 @@ curl -X POST http://localhost:4000/api/findings/enrich \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   --data-binary @snapshot.json
 
+# or let VulnBoard download the public feeds itself (CLI; same job exposed at
+# POST /api/automation/threat-intel/refresh and by the daily workflow)
+cd backend && npm run threat-intel:refresh -- --dry-run
+# in Docker (dev dependencies are pruned):
+# docker compose exec backend node dist/scripts/refreshThreatIntel.js --dry-run
+
 # resolve after a passed retest and export the standard bundle
 curl -X POST http://localhost:4000/api/findings/$FINDING_ID/retest \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -219,22 +238,37 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:4000/api/findings/ticket
 curl -X POST http://localhost:4000/api/findings/$FINDING_ID/ticket \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"provider": "jira"}'
+
+# poll linked tickets: record state, comment on and auto-close closed findings
+cd backend && npm run tickets:sync -- --provider github
+# in Docker (dev dependencies are pruned):
+# docker compose exec backend node dist/scripts/syncTickets.js --provider github
 ```
 
 Ticket credentials come from the backend environment (`GITHUB_TICKET_*`,
 `JIRA_*`, `LINEAR_*`); set one provider, or several and choose per request.
 Nothing is sent to a provider until an editor clicks "Create ... issue" or
-calls the endpoint.
+calls the endpoint, or until a ticket sync poll runs. Ticket sync uses the same
+credential variables and only touches the configured targets; tokens are never
+stored in the database or written to logs.
+
+Both jobs can also run on a schedule: set `THREAT_INTEL_REFRESH_ENABLED=true`
+and/or `TICKET_SYNC_ENABLED=true` for the opt-in in-process scheduler, or use
+the CLI commands from cron, or configure the `VULNBOARD_URL` repository
+variable and `VULNBOARD_SERVICE_TOKEN` secret for the scheduled GitHub Actions
+workflows (`threat-intel-refresh.yml`, `ticket-sync.yml`). See
+[docs/remediation.md](docs/remediation.md#automation-endpoints-and-workflows).
 
 See [docs/remediation.md](docs/remediation.md) for the priority formula, SLA
-table, workflow rules, ticket creation, the remediation UI, EPSS/KEV snapshot
-format, CVSS support, field mapping of the `security-findings` export, and
-current limitations.
+table, workflow rules, ticket creation and ticket state sync, scheduled
+EPSS/KEV refresh, automation endpoints and workflows, the remediation UI,
+EPSS/KEV snapshot format, CVSS support, field mapping of the
+`security-findings` export, and current limitations.
 
 > CI runs the backend test suite and type-check, the frontend type-check,
 > Vitest suite and production build, and the Docker Compose smoke test
-> exercises the remediation workflow, ticket configuration checks and bundle
-> export end to end.
+> exercises the remediation workflow, ticket configuration checks, automation
+> auth gating and bundle export end to end.
 
 ---
 
@@ -261,6 +295,12 @@ current limitations.
 | `JIRA_ISSUE_TYPE` / `JIRA_ALLOW_HTTP` | `Task` / `false` | Optional: Jira issue type; allow plain http only for a trusted self-hosted Jira |
 | `LINEAR_API_KEY` / `LINEAR_TEAM_ID` | — | Optional: Linear personal API key and target team id |
 | `VULNBOARD_PUBLIC_URL` | — | Optional: browser URL used for ticket backlinks to `/remediation?finding=<id>` |
+| `VULNBOARD_SERVICE_TOKEN` | — | Optional: static bearer token (32+ chars, `openssl rand -hex 32`) for `POST /api/automation/*`; blank disables automation (503) |
+| `THREAT_INTEL_REFRESH_ENABLED` / `THREAT_INTEL_REFRESH_INTERVAL_MINUTES` | `false` / `1440` | Optional: in-process EPSS/KEV refresh schedule (15–10080 min); runs on startup |
+| `THREAT_INTEL_REFRESH_TENANT` | — | Optional: restrict the refresh to one tenant (blank = all tenants) |
+| `THREAT_INTEL_EPSS_URL` / `THREAT_INTEL_KEV_URL` / `THREAT_INTEL_ALLOW_HTTP` | public feeds / `false` | Optional: feed mirrors (`https://` required; `ALLOW_HTTP=true` only for a trusted internal mirror) |
+| `TICKET_SYNC_ENABLED` / `TICKET_SYNC_INTERVAL_MINUTES` | `false` / `15` | Optional: in-process ticket poll schedule (5–1440 min); runs on startup |
+| `TICKET_SYNC_TENANT` / `TICKET_SYNC_AUTO_CLOSE` / `TICKET_SYNC_COMMENT` | — / `true` / `true` | Optional: tenant scope, auto-close and comment switches for scheduled ticket sync |
 
 ---
 

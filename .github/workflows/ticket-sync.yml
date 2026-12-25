@@ -1,0 +1,88 @@
+name: Ticket State Sync
+
+# Polls linked Jira/Linear/GitHub tickets every six hours: records remote state
+# changes on the finding timeline, comments on tickets of findings closed in
+# VulnBoard and auto-closes those still-open tickets. A closed ticket never
+# resolves a finding; the retest-gated workflow stays authoritative.
+#
+# Configure the VULNBOARD_URL repository variable and the
+# VULNBOARD_SERVICE_TOKEN secret to enable it; without them the run logs a
+# notice and succeeds. Provider credentials stay on the backend.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Only sync one provider (blank = every configured provider)"
+        required: false
+        default: ""
+        type: string
+      auto_close:
+        description: "Close remote tickets for findings closed in VulnBoard"
+        required: false
+        default: true
+        type: boolean
+      comment:
+        description: "Post remediation update comments"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ticket-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync linked tickets
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VULNBOARD_URL: ${{ vars.VULNBOARD_URL }}
+      VULNBOARD_SERVICE_TOKEN: ${{ secrets.VULNBOARD_SERVICE_TOKEN }}
+      PROVIDER: ${{ inputs.provider }}
+      AUTO_CLOSE: ${{ inputs.auto_close }}
+      COMMENT: ${{ inputs.comment }}
+    steps:
+      - name: Trigger ticket sync
+        run: |
+          if [ -z "$VULNBOARD_URL" ] || [ -z "$VULNBOARD_SERVICE_TOKEN" ]; then
+            echo "::notice::VULNBOARD_URL variable / VULNBOARD_SERVICE_TOKEN secret are not configured; skipping ticket sync."
+            exit 0
+          fi
+          python3 - <<'PY' > /tmp/payload.json
+          import json, os
+          payload = {}
+          if os.environ.get('PROVIDER'):
+              payload['provider'] = os.environ['PROVIDER'].strip().lower()
+          if os.environ.get('AUTO_CLOSE'):
+              payload['autoClose'] = os.environ['AUTO_CLOSE'].strip().lower() == 'true'
+          if os.environ.get('COMMENT'):
+              payload['comment'] = os.environ['COMMENT'].strip().lower() == 'true'
+          print(json.dumps(payload))
+          PY
+          HTTP=$(curl -sS --max-time 300 -o /tmp/ticket-sync.json -w '%{http_code}' \
+            -X POST "${VULNBOARD_URL%/}/api/automation/tickets/sync" \
+            -H "Authorization: Bearer ${VULNBOARD_SERVICE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data-binary @/tmp/payload.json)
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Ticket sync failed with HTTP $HTTP"
+            cat /tmp/ticket-sync.json || true
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          summary = json.load(open('/tmp/ticket-sync.json'))
+          keys = ('findingsScanned', 'linkedFindings', 'stateSynced', 'commentsPosted', 'autoClosed', 'failed')
+          print('ticket sync:', {key: summary.get(key) for key in keys})
+          failed = summary.get('failed') or 0
+          if failed:
+              for error in (summary.get('errors') or [])[:10]:
+                  print('failure:', error.get('provider'), error.get('ticketKey'), error.get('message'))
+              raise SystemExit(1)
+          PY

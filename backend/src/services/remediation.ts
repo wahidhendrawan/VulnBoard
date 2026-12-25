@@ -23,6 +23,35 @@ export interface RemediationFinding extends RiskFinding {
   remediationNote: string | null;
 }
 
+/** Map a persisted finding row (or API-shaped finding) to the fields the remediation rules read. */
+export function toRemediationFinding(finding: RiskFinding & { remediationNote: string | null }): RemediationFinding {
+  return {
+    severity: finding.severity,
+    status: finding.status,
+    retestStatus: finding.retestStatus,
+    owner: finding.owner ?? null,
+    cve: finding.cve ?? null,
+    dueDate: finding.dueDate ?? null,
+    createdAt: finding.createdAt,
+    updatedAt: finding.updatedAt ?? null,
+    resolvedAt: finding.resolvedAt ?? null,
+    retestedAt: finding.retestedAt ?? null,
+    cvssVersion: finding.cvssVersion ?? null,
+    cvssScore: finding.cvssScore ?? null,
+    cvssVector: finding.cvssVector ?? null,
+    epssScore: finding.epssScore ?? null,
+    epssPercentile: finding.epssPercentile ?? null,
+    epssUpdatedAt: finding.epssUpdatedAt ?? null,
+    kevListed: finding.kevListed,
+    kevDueDate: finding.kevDueDate ?? null,
+    kevRansomware: finding.kevRansomware,
+    ticketProvider: finding.ticketProvider ?? null,
+    ticketKey: finding.ticketKey ?? null,
+    ticketUrl: finding.ticketUrl ?? null,
+    remediationNote: finding.remediationNote ?? null,
+  };
+}
+
 export interface RemediationPatch {
   status?: RemediationStatus;
   retestStatus?: RetestStatus;
@@ -72,7 +101,8 @@ function valuesEqual(left: unknown, right: unknown): boolean {
   return left === right;
 }
 
-function inferTicketProvider(ticketUrl: string): TicketProvider {
+/** Infer the ticket provider from a ticket URL; self-hosted/unknown hosts map to `other`. */
+export function inferTicketProvider(ticketUrl: string): TicketProvider {
   try {
     const url = new URL(ticketUrl);
     const host = url.hostname.toLowerCase();

@@ -22,10 +22,10 @@ import {
   prepareRemediationUpdate,
   prepareRetestUpdate,
   RemediationValidationError,
-  type RemediationFinding,
-  type RemediationPatch,
+  toRemediationFinding,
   type RemediationUpdate,
 } from '../services/remediation';
+import { applyThreatIntelSnapshot, type ThreatIntelFinding } from '../services/threatIntelApply';
 import {
   isRemediationStatus,
   normalizeSeverity,
@@ -122,34 +122,6 @@ function buildSummary(items: FindingItem[]) {
   return { total: items.length, open, overdue, dueSoon, kevListed, byStatus, bySeverity, byPriority };
 }
 
-function toRemediationFinding(finding: FindingWithEngagement): RemediationFinding {
-  return {
-    severity: finding.severity,
-    status: finding.status,
-    retestStatus: finding.retestStatus,
-    owner: finding.owner ?? null,
-    cve: finding.cve ?? null,
-    dueDate: finding.dueDate ?? null,
-    createdAt: finding.createdAt,
-    updatedAt: finding.updatedAt ?? null,
-    resolvedAt: finding.resolvedAt ?? null,
-    retestedAt: finding.retestedAt ?? null,
-    cvssVersion: finding.cvssVersion ?? null,
-    cvssScore: finding.cvssScore ?? null,
-    cvssVector: finding.cvssVector ?? null,
-    epssScore: finding.epssScore ?? null,
-    epssPercentile: finding.epssPercentile ?? null,
-    epssUpdatedAt: finding.epssUpdatedAt ?? null,
-    kevListed: finding.kevListed,
-    kevDueDate: finding.kevDueDate ?? null,
-    kevRansomware: finding.kevRansomware,
-    ticketProvider: finding.ticketProvider ?? null,
-    ticketKey: finding.ticketKey ?? null,
-    ticketUrl: finding.ticketUrl ?? null,
-    remediationNote: finding.remediationNote ?? null,
-  };
-}
-
 async function findScopedFinding(req: AuthRequest, id: string, includeEngagement = false) {
   const allTenants = allTenantsRequested(req);
   return db.finding.findFirst({
@@ -238,86 +210,28 @@ router.post('/enrich', requireRole('editor'), async (req: AuthRequest, res) => {
   }
   const snapshot = parsed.data;
   const allTenants = allTenantsRequested(req);
-  const epssByCve = new Map(snapshot.epss.map((entry) => [entry.cve, entry]));
-  const kevByCve = new Map(snapshot.kev.map((entry) => [entry.cve, entry]));
-  const cves = [...new Set([...epssByCve.keys(), ...kevByCve.keys()])];
+  const cves = [...new Set([...snapshot.epss.map((entry) => entry.cve), ...snapshot.kev.map((entry) => entry.cve)])];
 
   const findings = await db.finding.findMany({
     where: { ...tenantWhere(req.user!, allTenants), cve: { in: cves } },
   }) as FindingWithEngagement[];
 
-  const matchedCves = new Set<string>();
-  for (const finding of findings) {
-    if (finding.cve && (epssByCve.has(finding.cve) || kevByCve.has(finding.cve))) matchedCves.add(finding.cve);
+  let summary;
+  try {
+    summary = await applyThreatIntelSnapshot({
+      snapshot,
+      findings: findings as ThreatIntelFinding[],
+      actor: { id: req.user!.id, email: req.user!.email },
+      source: 'threat-intel',
+      now: new Date(),
+    });
+  } catch (error) {
+    if (error instanceof RemediationValidationError) {
+      res.status(400).json({ message: error.message });
+      return;
+    }
+    throw error;
   }
-  const unmatchedCves = cves.filter((cve) => !matchedCves.has(cve));
-
-  const now = new Date();
-  let epssUpdated = 0;
-  let kevUpdated = 0;
-  let unchanged = 0;
-  const updatedIds: string[] = [];
-
-  // Validate and plan every update before writing so a bad finding cannot
-  // leave the batch partially applied.
-  const planned: { finding: FindingWithEngagement; prepared: RemediationUpdate; cve: string }[] = [];
-  for (const finding of findings) {
-    const cve = finding.cve;
-    if (!cve) continue;
-    const epss = epssByCve.get(cve);
-    const kev = kevByCve.get(cve);
-    if (!epss && !kev) continue;
-
-    const patch: RemediationPatch = {};
-    if (epss) {
-      patch.epssScore = epss.score;
-      patch.epssPercentile = epss.percentile;
-      patch.epssUpdatedAt = epss.updatedAt ? new Date(epss.updatedAt) : now;
-    }
-    if (kev) {
-      patch.kevListed = true;
-      patch.kevDueDate = kev.dueDate ? new Date(kev.dueDate) : null;
-      patch.kevRansomware = kev.ransomware ?? false;
-    }
-
-    let prepared: RemediationUpdate;
-    try {
-      prepared = prepareRemediationUpdate(toRemediationFinding(finding), patch, now);
-    } catch (error) {
-      if (error instanceof RemediationValidationError) {
-        res.status(400).json({ message: error.message });
-        return;
-      }
-      throw error;
-    }
-    if (prepared.noop) {
-      unchanged += 1;
-      continue;
-    }
-
-    const changedFields = Object.keys(prepared.changes);
-    if (changedFields.some((field) => field.startsWith('epss'))) epssUpdated += 1;
-    if (changedFields.some((field) => field.startsWith('kev'))) kevUpdated += 1;
-    updatedIds.push(finding.id);
-    planned.push({ finding, prepared, cve });
-  }
-
-  await db.$transaction(async (tx) => {
-    for (const { finding, prepared, cve } of planned) {
-      await tx.finding.update({ where: { id: finding.id }, data: prepared.data });
-      await tx.findingActivity.create({
-        data: {
-          findingId: finding.id,
-          tenantId: finding.tenantId,
-          actorId: req.user!.id,
-          actorEmail: req.user!.email,
-          action: 'risk.enriched',
-          note: null,
-          metadata: JSON.stringify({ ...prepared.metadata, source: 'threat-intel', cve }),
-        },
-      });
-    }
-  });
 
   await auditLog(req, {
     action: 'finding.enrich',
@@ -326,22 +240,22 @@ router.post('/enrich', requireRole('editor'), async (req: AuthRequest, res) => {
     metadata: {
       epss_entries: snapshot.epss.length,
       kev_entries: snapshot.kev.length,
-      findings_matched: findings.length,
-      findings_updated: updatedIds.length,
-      unmatched_cves: unmatchedCves.length,
+      findings_matched: summary.findingsMatched,
+      findings_updated: summary.findingsUpdated,
+      unmatched_cves: summary.unmatchedCves.length,
     },
   });
 
   res.json({
-    epssEntries: snapshot.epss.length,
-    kevEntries: snapshot.kev.length,
-    matchedCves: [...matchedCves].sort(),
-    unmatchedCves,
-    findingsMatched: findings.length,
-    findingsUpdated: updatedIds.length,
-    epssUpdated,
-    kevUpdated,
-    unchanged,
+    epssEntries: summary.epssEntries,
+    kevEntries: summary.kevEntries,
+    matchedCves: summary.matchedCves,
+    unmatchedCves: summary.unmatchedCves,
+    findingsMatched: summary.findingsMatched,
+    findingsUpdated: summary.findingsUpdated,
+    epssUpdated: summary.epssUpdated,
+    kevUpdated: summary.kevUpdated,
+    unchanged: summary.unchanged,
   });
 });
 

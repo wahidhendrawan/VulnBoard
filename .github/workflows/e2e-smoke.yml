@@ -136,6 +136,14 @@ jobs:
           cat ticket-error.json; echo ""
           [ "$CODE" = "503" ] || { echo "::error::Expected 503 when no ticket provider is configured, got $CODE"; exit 1; }
 
+          echo "=== Automation endpoints refuse requests until a service token is configured ==="
+          for path in threat-intel/refresh tickets/sync; do
+            CODE=$(curl -s -o automation-error.json -w '%{http_code}' -X POST "$BASE/api/automation/$path" \
+              -H "Content-Type: application/json" -d '{}')
+            cat automation-error.json; echo ""
+            [ "$CODE" = "503" ] || { echo "::error::Expected 503 for unconfigured automation ($path), got $CODE"; exit 1; }
+          done
+
           echo "=== Remediation patch (CVE, CVSS v4, owner, ticket link) ==="
           curl -fsS -X PATCH "$BASE/api/findings/$FINDING_ID" \
             -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
