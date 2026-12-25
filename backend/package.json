@@ -11,7 +11,9 @@
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:seed": "ts-node-dev --transpile-only src/seed.ts",
-    "threat-intel:snapshot": "ts-node --transpile-only src/scripts/buildThreatIntel.ts"
+    "threat-intel:snapshot": "ts-node --transpile-only src/scripts/buildThreatIntel.ts",
+    "threat-intel:refresh": "ts-node --transpile-only src/scripts/refreshThreatIntel.ts",
+    "tickets:sync": "ts-node --transpile-only src/scripts/syncTickets.ts"
   },
   "dependencies": {
     "@prisma/client": "5.22.0",

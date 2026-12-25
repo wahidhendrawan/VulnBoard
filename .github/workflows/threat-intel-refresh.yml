@@ -1,0 +1,96 @@
+name: Threat Intel Refresh
+
+# Daily EPSS/CISA KEV refresh.
+#  1. feed-check always downloads the public feeds and validates them with the
+#     snapshot converter, so feed-format drift is caught even without a deployment.
+#  2. refresh triggers the deployed VulnBoard automation endpoint when the
+#     VULNBOARD_URL repository variable and VULNBOARD_SERVICE_TOKEN secret are set.
+#     Without them the job logs a notice and succeeds (nothing is deployed by CI).
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: threat-intel-refresh
+  cancel-in-progress: false
+
+jobs:
+  feed-check:
+    name: Validate EPSS and KEV feeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PUPPETEER_SKIP_DOWNLOAD: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+      - name: Download public feeds
+        run: |
+          mkdir -p /tmp/threat-intel
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 180 \
+            https://epss.empiricalsecurity.com/epss_scores-current.csv.gz \
+            -o /tmp/threat-intel/epss_scores-current.csv.gz
+          gzip -dc /tmp/threat-intel/epss_scores-current.csv.gz > /tmp/threat-intel/epss_scores-current.csv
+          curl -fsSL --retry 3 --retry-delay 5 --max-time 180 \
+            https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json \
+            -o /tmp/threat-intel/known_exploited_vulnerabilities.json
+          ls -lh /tmp/threat-intel
+      - name: Validate feeds with the snapshot converter
+        working-directory: backend
+        run: |
+          npm run threat-intel:snapshot -- \
+            --epss /tmp/threat-intel/epss_scores-current.csv \
+            --kev /tmp/threat-intel/known_exploited_vulnerabilities.json \
+            -o /tmp/threat-intel/snapshot.json
+          python3 - <<'PY'
+          import json
+          snapshot = json.load(open('/tmp/threat-intel/snapshot.json'))
+          epss = len(snapshot['epss'])
+          kev = len(snapshot['kev'])
+          assert epss > 100_000, f'EPSS feed looks truncated: {epss} rows'
+          assert kev > 500, f'KEV feed looks truncated: {kev} entries'
+          print(f'feed check OK: {epss} EPSS rows, {kev} KEV entries')
+          PY
+
+  refresh:
+    name: Refresh deployed VulnBoard
+    needs: feed-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VULNBOARD_URL: ${{ vars.VULNBOARD_URL }}
+      VULNBOARD_SERVICE_TOKEN: ${{ secrets.VULNBOARD_SERVICE_TOKEN }}
+    steps:
+      - name: Trigger EPSS/KEV refresh
+        run: |
+          if [ -z "$VULNBOARD_URL" ] || [ -z "$VULNBOARD_SERVICE_TOKEN" ]; then
+            echo "::notice::VULNBOARD_URL variable / VULNBOARD_SERVICE_TOKEN secret are not configured; skipping the deployment refresh."
+            exit 0
+          fi
+          HTTP=$(curl -sS --max-time 300 -o /tmp/refresh.json -w '%{http_code}' \
+            -X POST "${VULNBOARD_URL%/}/api/automation/threat-intel/refresh" \
+            -H "Authorization: Bearer ${VULNBOARD_SERVICE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d '{}')
+          if [ "$HTTP" != "200" ]; then
+            echo "::error::Threat-intel refresh failed with HTTP $HTTP"
+            cat /tmp/refresh.json || true
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json
+          summary = json.load(open('/tmp/refresh.json'))
+          keys = ('findingsInScope', 'findingsMatched', 'findingsUpdated', 'kevCleared', 'unchanged')
+          print('refresh OK:', {key: summary.get(key) for key in keys})
+          PY

@@ -6,6 +6,9 @@
  * fixed, provider-owned endpoints are called. The module performs no network
  * I/O until `createTicket` is invoked, and the HTTP call is isolated behind a
  * small `FetchLike` shape so it can be unit tested without real credentials.
+ *
+ * Ticket state sync (src/services/ticketSync.ts) reuses the provider
+ * configuration and HTTP helpers exported here.
  */
 import { VULNBOARD_URL, VULNBOARD_VERSION } from '../version';
 import { withRisk, type RiskFinding } from './risk';
@@ -97,8 +100,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const BODY_LIMIT = 12_000;
 const TITLE_LIMIT = 250;
 const RESPONSE_TEXT_LIMIT = 200_000;
-const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const JIRA_KEY_PATTERN = /^[A-Z][A-Z0-9_]*-\d+$/;
+export const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+export const JIRA_KEY_PATTERN = /^[A-Z][A-Z0-9_]*-\d+$/;
 
 function envValue(env: TicketEnv, name: string): string | undefined {
   const value = env[name]?.trim();
@@ -122,7 +125,7 @@ function dateOnly(value: string | null | undefined): string | null {
   return parsed.toISOString().slice(0, 10);
 }
 
-function sanitizeMessage(raw: unknown, maxLength = 300): string {
+export function sanitizeMessage(raw: unknown, maxLength = 300): string {
   const text = singleLine(String(raw ?? ''));
   if (!text) return '';
   return text.length > maxLength ? `${text.slice(0, maxLength - 1)}…` : text;
@@ -286,12 +289,12 @@ export function buildTicketPayload(
 
 /* ── Provider configuration ───────────────────────────────────────────── */
 
-interface GithubConfig {
+export interface GithubConfig {
   token: string;
   repo: string;
 }
 
-interface JiraConfig {
+export interface JiraConfig {
   baseUrl: string;
   email: string;
   apiToken: string;
@@ -299,12 +302,12 @@ interface JiraConfig {
   issueType: string;
 }
 
-interface LinearConfig {
+export interface LinearConfig {
   apiKey: string;
   teamId: string;
 }
 
-function readGithubConfig(env: TicketEnv): GithubConfig {
+export function readGithubConfig(env: TicketEnv): GithubConfig {
   const missing = ticketProviderMissing('github', env);
   if (missing.length > 0) {
     throw new TicketProviderConfigError(`Ticket provider 'github' is not configured. Set ${missing.join(', ')}.`, missing);
@@ -316,7 +319,7 @@ function readGithubConfig(env: TicketEnv): GithubConfig {
   return { token: envValue(env, 'GITHUB_TICKET_TOKEN')!, repo };
 }
 
-function readJiraConfig(env: TicketEnv): JiraConfig {
+export function readJiraConfig(env: TicketEnv): JiraConfig {
   const missing = ticketProviderMissing('jira', env);
   if (missing.length > 0) {
     throw new TicketProviderConfigError(`Ticket provider 'jira' is not configured. Set ${missing.join(', ')}.`, missing);
@@ -350,7 +353,7 @@ function readJiraConfig(env: TicketEnv): JiraConfig {
   };
 }
 
-function readLinearConfig(env: TicketEnv): LinearConfig {
+export function readLinearConfig(env: TicketEnv): LinearConfig {
   const missing = ticketProviderMissing('linear', env);
   if (missing.length > 0) {
     throw new TicketProviderConfigError(`Ticket provider 'linear' is not configured. Set ${missing.join(', ')}.`, missing);
@@ -360,10 +363,10 @@ function readLinearConfig(env: TicketEnv): LinearConfig {
 
 /* ── HTTP helpers ─────────────────────────────────────────────────────── */
 
-async function requestJson(
+export async function requestJson(
   provider: TicketCreationProvider,
   url: string,
-  init: { method: string; headers: Record<string, string>; body: string },
+  init: { method: string; headers: Record<string, string>; body?: string },
   fetchImpl: FetchLike,
 ): Promise<{ ok: boolean; status: number; data: unknown }> {
   let response: { ok: boolean; status: number; text(): Promise<string> };
@@ -390,11 +393,11 @@ async function requestJson(
   return { ok: response.ok, status: response.status, data };
 }
 
-function recordOf(value: unknown): Record<string, unknown> | null {
+export function recordOf(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 }
 
-function extractProviderMessage(data: unknown): string {
+export function extractProviderMessage(data: unknown): string {
   const record = recordOf(data);
   if (!record) return sanitizeMessage(typeof data === 'string' ? data : '');
   if (typeof record.message === 'string') return sanitizeMessage(record.message);

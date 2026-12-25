@@ -12,7 +12,9 @@ import pdfRouter from './routes/pdf';
 import scannerRouter from './routes/scanner';
 import findingTemplatesRouter from './routes/findingTemplates';
 import findingsRouter from './routes/findings';
+import automationRouter from './routes/automation';
 import { assertJwtSecret } from './middleware/auth';
+import { startSchedulers } from './scheduler';
 
 export const app = express();
 // Exactly one proxy hop (the frontend nginx) so rate limits key on the real client IP.
@@ -79,6 +81,7 @@ app.use('/api/findings', findingsRouter);
 app.use('/api/reports', pdfRouter);
 app.use('/api/scanner', scannerRouter);
 app.use('/api/finding-templates', findingTemplatesRouter);
+app.use('/api/automation', automationRouter);
 
 app.use((err: Error & { statusCode?: number }, _req: Request, res: Response, _next: NextFunction) => {
   console.error(err);
@@ -93,4 +96,6 @@ if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`VulnBoard backend running on port ${PORT}`);
   });
+  // Opt-in: either scheduler only starts when its *_ENABLED flag is "true".
+  startSchedulers();
 }

@@ -130,6 +130,20 @@ export const FindingTicketCreateSchema = z.object({
   provider: z.enum(TICKET_CREATION_PROVIDERS).optional(),
 }).strict();
 
+/**
+ * POST /api/automation/tickets/sync body. Every field is optional: the default
+ * polls every configured provider and auto-closes/comments on tickets linked
+ * to findings that are closed in VulnBoard.
+ */
+export const TicketSyncRequestSchema = z.object({
+  provider: z.enum(TICKET_CREATION_PROVIDERS).optional(),
+  autoClose: z.boolean().optional(),
+  comment: z.boolean().optional(),
+}).strict();
+
+/** POST /api/automation/threat-intel/refresh takes no body; reject unknown fields. */
+export const ThreatIntelRefreshRequestSchema = z.object({}).strict();
+
 const ThreatIntelEpssEntrySchema = z.object({
   cve: CveId,
   score: z.number().finite().min(0).max(1),

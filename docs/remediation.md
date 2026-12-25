@@ -8,6 +8,12 @@ This increment turns those findings into a remediation workflow:
 - owner, remediation due date, notes, and a link to a Jira / Linear / GitHub issue;
 - one-click ticket creation in Jira, Linear or GitHub (the issue link is stored
   on the finding, no copy/paste required);
+- ticket state sync: polling linked Jira / Linear / GitHub tickets, posting a
+  remediation update comment and auto-closing tickets whose finding is closed
+  in VulnBoard;
+- scheduled EPSS / CISA KEV refresh (opt-in in-process scheduler, CLI,
+  automation endpoint and scheduled GitHub Actions workflow), including stale
+  KEV flag cleanup;
 - a remediation queue and finding workspace in the web UI (filters, SLA badges,
   retest actions, owner/note editing, activity timeline and ticket creation);
 - CVSS v4.0 and v3.1 base scoring, EPSS probability, and CISA KEV enrichment;
@@ -39,11 +45,17 @@ Existing findings are migrated with `status = open`, `retestStatus =
 not_requested`, and one backfilled `finding.imported` activity so the timeline
 works for data that existed before the migration.
 
+Scheduled refresh and ticket sync reuse the existing columns and record their
+state in `FindingActivity`; no additional migration is required.
+
 `FindingActivity` rows record `finding.created`, `finding.imported`,
 `status.changed`, `retest.requested`, `retest.passed`, `retest.failed`,
 `retest.reset`, `risk.updated`, `risk.enriched`, `ticket.linked`,
-`ticket.unlinked`, `ticket.created`, and `remediation.updated`, with the actor
-and a JSON change map.
+`ticket.unlinked`, `ticket.created`, `ticket.synced`, `ticket.commented`,
+`ticket.auto_closed`, and `remediation.updated`, with the actor and a JSON
+change map. System jobs record `actorEmail` values such as
+`automation:threat-intel-refresh` and `automation:ticket-sync` with `actorId =
+null`.
 
 ## Workflow rules
 
@@ -231,9 +243,10 @@ capped at 1,000 entries. The response reports `epssEntries`, `kevEntries`,
 transaction; each changed finding gets a `risk.enriched` activity. The import
 is audited as `finding.enrich`.
 
-To build that snapshot from the public feeds, download them first (the threat
-intel path performs no outbound network calls; only an explicit ticket-create
-request calls a provider) and run the converter:
+To build that snapshot from the public feeds, download them first (the snapshot
+converter performs no outbound network calls; the scheduled refresh below and
+explicit ticket create/sync requests are the only outbound paths) and run the
+converter:
 
 ```bash
 # FIRST EPSS CSV (epss_scores-current.csv.gz) and CISA KEV JSON
@@ -251,6 +264,83 @@ columns are fine) and skips `#` comment lines. The KEV converter accepts the
 CISA `{ "vulnerabilities": [...] }` document or a bare array and reads
 `cveID`/`cve`, `dueDate`, and `knownRansomwareCampaignUse` (or `ransomware`).
 Malformed rows fail with a clear error instead of being silently dropped.
+
+### Scheduled EPSS / KEV refresh
+
+`POST /api/findings/enrich` remains the snapshot-import path. For routine
+updates VulnBoard can download the public feeds itself and apply only the
+entries relevant to existing findings:
+
+| Feed | Default URL | Notes |
+| --- | --- | --- |
+| EPSS | `https://epss.empiricalsecurity.com/epss_scores-current.csv.gz` | FIRST EPSS gzip CSV. The current feed has no `date` column; the `score_date` from the `#` comment header is stored as `epssUpdatedAt`. |
+| CISA KEV | `https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json` | CISA catalog JSON. |
+
+`THREAT_INTEL_EPSS_URL` / `THREAT_INTEL_KEV_URL` override the URLs (for example
+an internal mirror). Both must be `https://`; `THREAT_INTEL_ALLOW_HTTP=true`
+permits a trusted internal `http://` mirror. URLs with embedded credentials are
+refused, and feed URLs, tokens and raw feed contents are never stored or
+logged.
+
+Each run:
+
+1. loads every finding with a CVE in scope (`THREAT_INTEL_REFRESH_TENANT`, or
+   every tenant when unset) and downloads the enabled feeds;
+2. validates every feed row and retains only entries for those CVEs, so the
+   400k-row EPSS catalog is not held in memory or written to the database;
+3. applies the snapshot through the same validated planner as
+   `POST /api/findings/enrich` (one transaction, `risk.enriched` activities
+   with `source: "threat-intel-refresh"`);
+4. when the KEV feed was downloaded and contains entries, clears `kevListed`,
+   `kevDueDate` and `kevRansomware` for findings whose CVE is no longer in the
+   catalog (activity metadata carries `stale: true`). Stale flags are **not**
+   cleared when the KEV feed is skipped, empty or not fetched, so a broken or
+   truncated catalog cannot wipe flags.
+
+A failed download, an oversized feed (default 64 MiB download / 128 MiB
+decompressed, 30 s timeout), a non-2xx response or a malformed row aborts the
+run before anything is written. An empty `epss` feed plus a populated KEV feed
+still refreshes KEV; an empty KEV feed does not clear anything.
+
+Three ways to run it:
+
+```bash
+# 1. CLI (cron/systemd or a sidecar); prints a JSON summary to stdout.
+cd backend
+npm run threat-intel:refresh -- [--tenant <id>] [--dry-run] [--epss-only|--kev-only] [--no-clear-stale-kev]
+#    In the Docker image (dev dependencies are pruned) use the compiled script:
+#    docker compose exec backend node dist/scripts/refreshThreatIntel.js --dry-run
+# 2. Opt-in in-process scheduler (runs on startup, then every interval):
+#    THREAT_INTEL_REFRESH_ENABLED=true
+#    THREAT_INTEL_REFRESH_INTERVAL_MINUTES=1440   (15–10080)
+#    THREAT_INTEL_REFRESH_TENANT=                 (blank = all tenants)
+# 3. Automation endpoint for external schedulers/workflows (see below):
+curl -X POST http://localhost:4000/api/automation/threat-intel/refresh \
+  -H "Authorization: Bearer $VULNBOARD_SERVICE_TOKEN" \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+The CLI `--dry-run` flag downloads and plans without writing findings,
+activities or audit rows. `--epss-only` / `--kev-only` refresh a single feed;
+stale KEV clearing is disabled whenever the KEV feed is not part of the run.
+
+The summary (CLI stdout, automation response and workflow log) contains
+`refreshedAt`, `tenantId`, `dryRun`, `feedEntries` (`epss`, `kev` rows
+downloaded), `relevantEntries` (entries retained for the scoped findings),
+`findingsInScope`, `findingsMatched`, `findingsUpdated`, `epssUpdated`,
+`kevUpdated`, `kevCleared`, `unchanged`, `byTenant`, and `skipped`
+(`no-findings-with-cve` when there is nothing to enrich). Each affected tenant
+gets an `AuditLog` row with action `finding.enrich_refresh` (system actor
+`automation:threat-intel-refresh` or `automation:service-token`). A second
+refresh in the same process is rejected with HTTP 409; a run already in flight
+in another replica is not detected (both runs are idempotent).
+
+The scheduled workflow `.github/workflows/threat-intel-refresh.yml` runs daily
+and on `workflow_dispatch`: its `feed-check` job always downloads the live feeds
+and validates them with the snapshot converter (catching feed-format drift),
+then the `refresh` job calls the automation endpoint when the `VULNBOARD_URL`
+repository variable and `VULNBOARD_SERVICE_TOKEN` secret are configured. Without
+those settings the job prints a notice and succeeds.
 
 ### Export a `security-findings` v0.1 bundle
 
@@ -310,12 +400,15 @@ headers are never echoed.
 Security notes: only fixed provider endpoints are called (no user-supplied
 destination URL or token), the Jira base URL rejects embedded credentials and
 plain `http://` unless `JIRA_ALLOW_HTTP=true`, and provider requests time out
-after 15 seconds. Outbound calls happen only on an explicit create request.
+after 15 seconds. Outbound calls in this section happen only on an explicit
+create request; the opt-in background paths are described under
+[Scheduled EPSS / KEV refresh](#scheduled-epss--kev-refresh) and
+[Ticket state sync](#ticket-state-sync).
 
-Limitations: creation is one-way. VulnBoard does not poll issue state, sync
-comments or reopen/close findings from the ticket, and Jira descriptions are
-sent as the REST v2 plain-text field (Markdown renders as readable text, not
-rich formatting). Only one target per provider is configurable (one GitHub repo,
+Limitations: creation is one-way; polling, remediation comments and auto-close
+live in [Ticket state sync](#ticket-state-sync). Jira descriptions are sent as
+the REST v2 plain-text field (Markdown renders as readable text, not rich
+formatting). Only one target per provider is configurable (one GitHub repo,
 one Jira project, one Linear team), and labels/assignees are not set. Evidence
 text is included in the issue body, so only create tickets for findings whose
 evidence is safe to share with the ticket audience. There is no distributed
@@ -323,6 +416,154 @@ lock; two simultaneous create requests for the same finding could both create
 an issue, although the second link update is last-write-wins. If the database
 update fails after the provider accepted the issue, the issue exists without a
 link; create the link with `PATCH /api/findings/:id` using the issue URL.
+
+## Ticket state sync
+
+Ticket sync polls linked Jira, Linear and GitHub tickets and reconciles them
+with the VulnBoard remediation workflow. It reuses the provider credentials and
+target configuration from [Ticket creation](#ticket-creation); a provider must
+be fully configured before any of its tickets are polled.
+
+### What a poll does
+
+For every finding in scope that has a `ticketUrl` and a supported provider:
+
+1. **Poll** the remote ticket state:
+   - GitHub: `/repos/<repo>/issues/<n>` → `open` / `closed`;
+   - Jira: `<JIRA_BASE_URL>/rest/api/2/issue/<key>?fields=status` → closed when
+     the status category is `done`;
+   - Linear: `issue(id:)` → closed when the workflow state type is `completed`
+     or `canceled`.
+2. **Record state changes.** The first observation and every later change
+   writes a `ticket.synced` activity with the provider key/URL, remote state and
+   previous state. The state is derived from the newest `ticket.synced` /
+   `ticket.auto_closed` activity, so no schema change is needed.
+3. **Comment and auto-close closed findings.** When the finding is closed in
+   VulnBoard (`resolved`, `accepted`, `false_positive`) and the ticket is still
+   open:
+   - with `comment` enabled (default), post one remediation-update comment
+     (status, retest, priority, owner, CVE, effective due date and a backlink to
+     the finding; no description/evidence payload);
+   - with `autoClose` enabled (default), transition the ticket to a done state
+     (GitHub PATCH `state: "closed"`; Jira first transition whose target category
+     is `done`; Linear first team workflow state of type `completed`).
+
+   The comment carries a `ticket.commented` activity and the close carries a
+   `ticket.auto_closed` activity, both keyed by a closure identity
+   (`resolved:<resolvedAt ISO>` for resolved findings, otherwise the closed
+   status). That makes the actions idempotent: a repeat poll only reads the
+   ticket; if a previous run posted the comment but failed to close, the retry
+   skips the comment and only closes; and once VulnBoard has auto-closed a
+   ticket for a closure, a manual reopen is respected (it is not closed again
+   for that closure).
+
+4. **A closed ticket never resolves a finding.** The retest-gated lifecycle
+   stays authoritative: when the ticket is closed but the finding is still open
+   the sync only records `ticket.synced` and reports the finding in
+   `remoteClosedOpenFindings` for an operator to triage. Findings are never
+   mutated by ticket sync.
+
+Provider failures (network, HTTP errors, unexpected payloads, missing done
+transition/state) are isolated per finding: the run continues, the failure is
+counted in `failed`, and a sanitized message is returned in `errors`. Any
+configured provider secret (and the Jira basic-auth blob) is redacted from
+those messages before they are returned, audited or logged.
+
+### Targets and safety rails
+
+- Only tickets at the configured provider targets are polled: GitHub URLs must
+  be `github.com` issues in `GITHUB_TICKET_REPO`, Jira URLs must be on the
+  `JIRA_BASE_URL` origin (key from `/browse/<KEY>` or `ticketKey`), and Linear
+  URLs must be on `linear.app` with the issue's team matching
+  `LINEAR_TEAM_ID`. Mismatched links are counted as
+  `skippedWrongTarget`; `ticketProvider: "other"` (for example self-hosted
+  Jira without a known API base) is skipped as `skippedUnsupportedProvider`.
+- All provider calls use fixed endpoints derived from configuration; request
+  bodies and URLs never supply a destination or token. Tokens are never stored
+  in findings/activities/audit rows, returned in responses, or logged.
+- GitHub and Jira requests use the existing 15-second timeout; each finding is
+  handled independently, so one bad ticket does not stop the batch.
+- `autoClose` and `comment` default to `true`; both can be turned off (CLI
+  `--no-auto-close` / `--no-comment`, the automation request body or
+  `TICKET_SYNC_AUTO_CLOSE=false` / `TICKET_SYNC_COMMENT=false`).
+- `provider` limits a run to one configured provider. Findings linked to other
+  providers are counted as `skippedUnconfiguredProvider`.
+
+### Running a sync
+
+```bash
+# CLI (cron/sidecar): exit code 1 when any ticket failed, 0 otherwise.
+cd backend
+npm run tickets:sync -- [--tenant <id>] [--provider github|jira|linear] \
+  [--no-auto-close] [--no-comment]
+# In the Docker image (dev dependencies are pruned) use the compiled script:
+#   docker compose exec backend node dist/scripts/syncTickets.js
+
+# Opt-in in-process scheduler:
+#   TICKET_SYNC_ENABLED=true
+#   TICKET_SYNC_INTERVAL_MINUTES=15           (5–1440)
+#   TICKET_SYNC_TENANT=                       (blank = all tenants)
+#   TICKET_SYNC_AUTO_CLOSE=true
+#   TICKET_SYNC_COMMENT=true
+
+# Automation endpoint (external scheduler/workflow; always all tenants):
+curl -X POST http://localhost:4000/api/automation/tickets/sync \
+  -H "Authorization: Bearer $VULNBOARD_SERVICE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"github","autoClose":true,"comment":true}'
+```
+
+The summary contains `syncedAt`, `tenantId`, `autoClose`, `comment`,
+`providers` (configured/unconfigured/missing variable names/config errors),
+`findingsScanned`, `linkedFindings`, the skip counters
+(`skippedUnsupportedProvider`, `skippedUnconfiguredProvider`,
+`skippedWrongTarget`), `remoteOpen`, `remoteClosed`,
+`remoteClosedOpenFindings`, `stateSynced`, `commentsPosted`, `autoClosed`,
+`failed`, sanitized `errors` (capped at the first 50 failures), `byTenant`, and `skipped`
+(`no-configured-provider` or `no-linked-tickets`). Each tenant with linked
+tickets gets an `AuditLog` row with action `finding.ticket_sync`; repeated
+no-op polls are audited too, so cron health is visible. An overlapping sync in
+the same process is rejected with HTTP 409.
+
+The scheduled workflow `.github/workflows/ticket-sync.yml` runs every six hours
+and on `workflow_dispatch` (optional `provider`, `auto_close`, `comment`
+inputs). It calls the automation endpoint when `VULNBOARD_URL` and
+`VULNBOARD_SERVICE_TOKEN` are configured and otherwise prints a notice and
+succeeds. A run with failed tickets fails the workflow after printing the
+sanitized errors.
+
+## Automation endpoints and workflows
+
+External schedulers trigger the jobs through two service-token endpoints; the
+same jobs are available as CLI commands for self-hosted cron and as opt-in
+in-process schedulers:
+
+| Endpoint | Body | Scope |
+| --- | --- | --- |
+| `POST /api/automation/threat-intel/refresh` | `{}` (no fields) | all tenants |
+| `POST /api/automation/tickets/sync` | optional `provider`, `autoClose`, `comment` | all tenants |
+
+Authentication is a single static bearer token from `VULNBOARD_SERVICE_TOKEN`
+(at least 32 characters; generate with `openssl rand -hex 32`). It is compared
+in constant time and is deliberately separate from user JWTs: the token can
+only trigger these two jobs and cannot read findings, engagements or reports.
+When the variable is unset, too short or a placeholder, both endpoints answer
+HTTP 503; a missing or wrong token answers HTTP 401. Tokens are never echoed or
+logged; requests are recorded in the audit log under the system actor
+`automation:service-token`. The endpoints are covered by the global `/api`
+rate limit and reject overlapping runs with HTTP 409.
+
+To enable the scheduled workflows, configure on the repository:
+
+- repository variable `VULNBOARD_URL` — base URL of the deployment, e.g.
+  `https://vulnboard.example.com`;
+- repository secret `VULNBOARD_SERVICE_TOKEN` — the same value as the backend's
+  `VULNBOARD_SERVICE_TOKEN`.
+
+Without them the workflows skip the remote call with a notice. Provider
+credentials stay on the backend and are never passed to GitHub Actions. Never
+commit the service token or provider credentials; `.env.example` leaves them
+blank.
 
 ## Remediation UI
 
@@ -437,24 +678,52 @@ python3 /path/to/security-findings/scripts/validate.py bundle.json
   reads are written to the audit log.
 - Mutations and exports write `AuditLog` rows:
   `finding.update`, `finding.retest`, `finding.ticket_create`, `finding.enrich`,
+  `finding.enrich_refresh`, `finding.ticket_sync`,
   `engagement.export_security_findings`; super-admin list/read activity is
   audited as `finding.list_all_tenants`, `finding.read_all_tenants`,
-  `finding.activity_all_tenants`.
+  `finding.activity_all_tenants`. Automation runs are attributed to the system
+  actor (`automation:service-token` or the job's `automation:*` actor) and are
+  written per affected tenant; a refresh with no candidate findings and no
+  explicit tenant has no tenant to attribute and is not audited.
 
 ## Limitations and follow-ups
 
 - **CVSS is base-only** (see above). Temporal/Threat and Environmental
   vectors are rejected; supporting them would need the full CVSS v4.0 macro
-  scoring.
-- **EPSS/KEV are snapshot driven.** VulnBoard does not poll FIRST or CISA on a
-  schedule. An operator (or a cron job) downloads the feeds, runs the converter
-  and posts the snapshot. Enrichment only updates CVEs present in the snapshot;
-  it does not clear KEV flags for CVEs missing from a later snapshot. A
-  scheduled in-app refresh remains a follow-up.
-- **Ticket creation is one-way.** Issues can be created in one configured
-  Jira/Linear/GitHub target and their link is stored; VulnBoard does not poll
-  state, sync comments or close findings from the ticket. See
-  [Ticket creation](#ticket-creation) for credentials and limitations.
+  scoring. Ticket sync does not change CVSS behaviour.
+- **EPSS/KEV refresh limitations.** The refresh downloads the full public
+  feeds on every run (no conditional requests or incremental updates) and
+  validates every row, so a malformed row anywhere in a feed aborts the whole
+  run. Only CVEs already present on findings are stored. EPSS scores are never
+  cleared when a CVE disappears from the EPSS file; only KEV flags are cleared,
+  and only when the KEV feed itself was downloaded, non-empty and `clearStaleKev`
+  is enabled. In-process scheduling is per replica: the 409 lock only guards
+  one process, and multiple replicas, the CLI and the automation endpoint can
+  run concurrently (both are idempotent, but feed downloads are duplicated).
+  The scheduler runs on startup by default, so an operator should use either
+  the scheduler or an external cron, not both. Default feed URLs and sizes are
+  not configurable from a request; size/timeout tuning variables
+  (`THREAT_INTEL_MAX_FEED_BYTES`, `THREAT_INTEL_MAX_UNCOMPRESSED_BYTES`,
+  `THREAT_INTEL_FEED_TIMEOUT_MS`) are read from the environment only.
+- **Ticket sync is one-way and poll-based.** VulnBoard posts comments and closes
+  tickets, but it does not import ticket comments into the timeline, reopen
+  tickets for reopened findings, or react to provider webhooks; changes are
+  observed on the next poll. Findings are never auto-resolved from a closed
+  ticket. GitHub tickets must belong to `GITHUB_TICKET_REPO` and Jira tickets
+  must be on `JIRA_BASE_URL`; self-hosted Jira links and other providers are
+  skipped. Comment/close are separate provider calls, so a partial failure can
+  leave a comment without a close until the next poll retries the close; no
+  distributed lock prevents concurrent polls across replicas, and two
+  simultaneous replicas could both attempt a comment before either records the
+  `ticket.commented` activity. Jira comments are posted as REST v2 text
+  (Markdown shows literally), Linear closes with the team's first `completed`
+  state, and labels/assignees are not changed. Activity-based idempotency is
+  per closure: reopening and re-closing as `accepted`/`false_positive` reuses
+  the same closure key and therefore does not comment/close again unless the
+  finding was `resolved` with a new `resolvedAt`.
+- **Ticket creation remains one-way.** See [Ticket creation](#ticket-creation)
+  and [Ticket state sync](#ticket-state-sync) for credentials, behaviour and
+  limits.
 - **Queue filtering/pagination:** DB filters (`status`, `severity`, `owner`,
   `kev`, `cve`, `engagementId`) run in SQL; `overdue` and priority sorting run
   in memory over the filtered set. This is appropriate for a consultant's
